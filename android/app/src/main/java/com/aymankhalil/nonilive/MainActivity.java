@@ -2,11 +2,13 @@ package com.aymankhalil.nonilive;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
@@ -49,6 +51,8 @@ public class MainActivity extends Activity {
     private static final int REQ_MIC = 42;
     private static final String KEY_ALIAS = "noni-live-keys";
     private WebView webView;
+    private PermissionRequest pendingPermissionRequest;
+    private boolean micDialogShowing = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -62,6 +66,9 @@ public class MainActivity extends Activity {
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setAllowFileAccess(false);
         s.setAllowContentAccess(false);
+        s.setTextZoom(100);
+        s.setUseWideViewPort(true);
+        s.setLoadWithOverviewMode(false);
 
         final WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
                 .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
@@ -90,23 +97,101 @@ public class MainActivity extends Activity {
                     for (String r : request.getResources()) {
                         if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) wantsAudio = true;
                     }
-                    if (wantsAudio && checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                    if (!wantsAudio) {
+                        request.deny();
+                        return;
+                    }
+                    if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                             == PackageManager.PERMISSION_GRANTED) {
                         request.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
                     } else {
-                        request.deny();
+                        // Keep the WebView request alive while Android asks the
+                        // user. Denying here was the 0.1.4 bug: getUserMedia
+                        // failed before the native permission dialog finished.
+                        if (pendingPermissionRequest != null) pendingPermissionRequest.deny();
+                        pendingPermissionRequest = request;
+                        showMicExplanation();
                     }
                 });
+            }
+
+            @Override
+            public void onPermissionRequestCanceled(PermissionRequest request) {
+                if (pendingPermissionRequest == request) pendingPermissionRequest = null;
             }
         });
 
         webView.addJavascriptInterface(new Bridge(), "AndroidBridge");
 
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
-        }
-
+        // Do not request the microphone at startup: ask with an Arabic
+        // explanation on first use, then grant the waiting WebView request.
         webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");
+    }
+
+
+    private void notifyMicResult(boolean granted) {
+        if (webView != null) {
+            webView.evaluateJavascript(
+                    "window.__micPermissionResult && window.__micPermissionResult(" + granted + ")", null);
+        }
+    }
+
+    private void showMicExplanation() {
+        if (micDialogShowing) return;
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED) {
+            if (pendingPermissionRequest != null) {
+                pendingPermissionRequest.grant(
+                        new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                pendingPermissionRequest = null;
+            }
+            notifyMicResult(true);
+            return;
+        }
+        micDialogShowing = true;
+        new AlertDialog.Builder(this)
+                .setTitle("إذن الميكروفون")
+                .setMessage("نوني لايف محتاجة الميكروفون عشان تسمعك وترد عليك صوت. "
+                        + "دوس «اسمح» وبعدين اسمح بالإذن اللي هيظهر من الموبايل.")
+                .setPositiveButton("اسمح", (dialog, which) -> {
+                    micDialogShowing = false;
+                    requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+                })
+                .setNegativeButton("مش دلوقتي", (dialog, which) -> {
+                    micDialogShowing = false;
+                    if (pendingPermissionRequest != null) {
+                        pendingPermissionRequest.deny();
+                        pendingPermissionRequest = null;
+                    }
+                    notifyMicResult(false);
+                })
+                .setOnCancelListener(dialog -> {
+                    micDialogShowing = false;
+                    if (pendingPermissionRequest != null) {
+                        pendingPermissionRequest.deny();
+                        pendingPermissionRequest = null;
+                    }
+                    notifyMicResult(false);
+                })
+                .show();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQ_MIC) return;
+        boolean granted = grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        if (pendingPermissionRequest != null) {
+            if (granted) {
+                pendingPermissionRequest.grant(
+                        new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+            } else {
+                pendingPermissionRequest.deny();
+            }
+            pendingPermissionRequest = null;
+        }
+        notifyMicResult(granted);
     }
 
     @Override
@@ -201,10 +286,17 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void requestMic() {
+            runOnUiThread(() -> showMicExplanation());
+        }
+
+        @JavascriptInterface
+        public void openAppSettings() {
             runOnUiThread(() -> {
-                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-                        != PackageManager.PERMISSION_GRANTED) {
-                    requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+                try {
+                    Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:" + getPackageName()));
+                    startActivity(intent);
+                } catch (Exception ignored) {
                 }
             });
         }

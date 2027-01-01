@@ -127,24 +127,65 @@
 
   // ---- microphone capture --------------------------------------------------
   var micStream = null, micCtx = null, micNode = null, micSource = null;
-  function getMic() {
-    if (bridge && !bridge.micGranted()) bridge.requestMic();
-    var attempts = [
-      { audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } },
-      { audio: true }
-    ];
-    var chain = Promise.reject(new Error('start'));
-    attempts.forEach(function (c) {
-      chain = chain.catch(function () { return navigator.mediaDevices.getUserMedia(c); });
+  var micPermissionResolve = null;
+  window.__micPermissionResult = function (granted) {
+    if (micPermissionResolve) {
+      var resolve = micPermissionResolve;
+      micPermissionResolve = null;
+      resolve(!!granted);
+    }
+  };
+  function ensureNativeMic() {
+    if (!bridge) return Promise.resolve(true);
+    if (bridge.micGranted()) return Promise.resolve(true);
+    // Wait for the native Android permission answer BEFORE getUserMedia.
+    // In 0.1.4 both raced, so WebView denied capture immediately (Error).
+    return new Promise(function (resolve) {
+      micPermissionResolve = resolve;
+      bridge.requestMic();
+      setTimeout(function () {
+        if (micPermissionResolve === resolve) {
+          micPermissionResolve = null;
+          resolve(bridge.micGranted());
+        }
+      }, 120000);
     });
-    return chain;
+  }
+  function getMic() {
+    return ensureNativeMic().then(function (granted) {
+      if (!granted) {
+        var denied = new Error('Android microphone permission was not granted');
+        denied.name = 'NotAllowedError';
+        throw denied;
+      }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        var unsupported = new Error('mediaDevices unavailable, secureContext=' + window.isSecureContext);
+        unsupported.name = 'NotSupportedError';
+        throw unsupported;
+      }
+      var attempts = [
+        { audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } },
+        { audio: { channelCount: 1 } },
+        { audio: true }
+      ];
+      var chain = Promise.reject(new Error('start'));
+      attempts.forEach(function (c) {
+        chain = chain.catch(function () { return navigator.mediaDevices.getUserMedia(c); });
+      });
+      return chain;
+    });
   }
   function micErrorText(err) {
-    var name = (err && err.name) || '';
-    if (name === 'NotAllowedError') return 'إذن الميكروفون مرفوض — اسمح بيه من إعدادات الموبايل للتطبيق';
-    if (name === 'NotFoundError') return 'مفيش ميكروفون متاح على الجهاز';
-    if (name === 'NotReadableError') return 'الميكروفون مشغول في تطبيق تاني';
-    return 'مش قادرة أوصل للميكروفون (' + (name || err) + ')';
+    var name = (err && err.name) || 'Error';
+    var message = (err && err.message) || String(err || '');
+    var detail = ' [' + name + (message ? ': ' + message : '') +
+      ' | إذن الموبايل: ' + (bridge && bridge.micGranted() ? 'مسموح' : 'مش مسموح') +
+      ' | سياق آمن: ' + (window.isSecureContext ? 'أيوه' : 'لا') + ']';
+    if (name === 'NotAllowedError') return 'إذن الميكروفون مش مسموح — دوس «ابدأ الكلام» واسمح، أو افتح إعدادات التطبيق من زرار الميك في الإعدادات وفعّل الميكروفون.' + detail;
+    if (name === 'NotFoundError') return 'مفيش ميكروفون متاح على الجهاز.' + detail;
+    if (name === 'NotReadableError') return 'الميكروفون مشغول في تطبيق تاني — اقفله وجرب تاني.' + detail;
+    if (name === 'NotSupportedError') return 'المتصفح الداخلي مش داعم فتح الميك هنا.' + detail;
+    return 'مش قادرة أوصل للميكروفون.' + detail;
   }
   function startCapture(onChunk) {
     return getMic().then(function (stream) {
@@ -397,7 +438,14 @@
   // ---- settings actions ----------------------------------------------------
   $('settingsBtn').addEventListener('click', function () {
     $('settings').classList.toggle('open');
+    $('settings').scrollTop = 0;
     refreshKeyStates();
+  });
+  $('closeSettings').addEventListener('click', function () {
+    $('settings').classList.remove('open');
+  });
+  $('openAppSettings').addEventListener('click', function () {
+    if (bridge && bridge.openAppSettings) bridge.openAppSettings();
   });
   function exitApp() {
     stopTalking();

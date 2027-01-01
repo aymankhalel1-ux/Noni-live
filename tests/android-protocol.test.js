@@ -51,3 +51,29 @@ test('claude and openai builders/extractors', () => {
   assert.equal(JSON.parse(P.openAiBody('m', history)).messages.length, 2);
   assert.equal(P.openAiText({ choices: [{ message: { content: 'أهلاً' } }] }), 'أهلاً');
 });
+
+test('0.1.5 mic permission flow and compact UI regressions', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const root = path.join(__dirname, '..');
+  const java = fs.readFileSync(path.join(root,
+    'android/app/src/main/java/com/aymankhalil/nonilive/MainActivity.java'), 'utf8');
+  const app = fs.readFileSync(path.join(root,
+    'android/app/src/main/assets/app.js'), 'utf8');
+  const html = fs.readFileSync(path.join(root,
+    'android/app/src/main/assets/index.html'), 'utf8');
+  const gradle = fs.readFileSync(path.join(root, 'android/app/build.gradle'), 'utf8');
+  assert.match(java, /pendingPermissionRequest = request/);
+  assert.match(java, /onRequestPermissionsResult/);
+  assert.match(java, /showMicExplanation/);
+  assert.match(java, /setTextZoom\(100\)/);
+  assert.doesNotMatch(java, /requestPermissions\(new String\[\]\{Manifest\.permission\.RECORD_AUDIO\}, REQ_MIC\);\n        \}\n\n        webView\.loadUrl/);
+  assert.match(app, /ensureNativeMic\(\)\.then/);
+  assert.match(app, /__micPermissionResult/);
+  assert.match(app, /secureContext|isSecureContext/);
+  assert.match(html, /position:fixed; inset:8px/);
+  assert.match(html, /id="closeSettings"/);
+  assert.match(html, /width:76px; height:76px/);
+  assert.match(gradle, /versionCode 15/);
+  assert.match(gradle, /versionName "0\.1\.5"/);
+});

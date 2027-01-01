@@ -7,39 +7,39 @@
 <style>
   * { box-sizing: border-box; }
   body { margin:0; font-family: system-ui, "Segoe UI", Tahoma, sans-serif; background:#0b1d3a; color:#eaf2ff;
-         display:flex; flex-direction:column; height:100dvh; padding:10px; gap:8px; }
+         display:flex; flex-direction:column; height:100dvh; padding:8px; gap:6px; }
   header { display:flex; align-items:center; justify-content:space-between; }
-  header .title { font-weight:700; font-size:18px; }
-  button { border:0; border-radius:999px; padding:10px 18px; font-size:15px; cursor:pointer;
+  header { gap:8px; flex-wrap:nowrap; } header .title { font-weight:700; font-size:16px; white-space:nowrap; } header .actions { display:flex; gap:6px; flex-wrap:nowrap; }
+  button { border:0; border-radius:999px; padding:8px 14px; font-size:14px; cursor:pointer;
            background:#1d4e89; color:#fff; }
   button:active { opacity:.8; }
   .danger { background:#b3261e; }
   .ghost { background:transparent; border:1px solid #3a6396; }
-  #orb { width:110px; height:110px; margin:4px auto; border-radius:50%;
+  #orb { width:76px; height:76px; margin:2px auto; flex:none; border-radius:50%;
          background:radial-gradient(circle at 35% 35%, #9be7ff, #2b7fd4 60%, #174a7c);
-         display:flex; align-items:center; justify-content:center; font-size:44px; font-weight:800; color:#fff;
+         display:flex; align-items:center; justify-content:center; font-size:32px; font-weight:800; color:#fff;
          transition: transform .15s; }
   #orb.listening { box-shadow:0 0 0 6px rgba(80,200,255,.35); }
   #orb.speaking { box-shadow:0 0 0 10px rgba(120,255,190,.35); }
-  #status { text-align:center; min-height:22px; font-size:15px; }
+  #status { text-align:center; min-height:20px; font-size:14px; line-height:1.45; }
   #levelWrap { height:8px; background:#123058; border-radius:99px; overflow:hidden; }
   #level { height:100%; width:0%; background:#57c8ff; transition:width .08s; }
-  #talkBtn { align-self:center; font-size:18px; padding:14px 42px; background:#1f9d6c; }
+  #talkBtn { align-self:center; font-size:16px; padding:11px 34px; flex:none; background:#1f9d6c; }
   #talkBtn.on { background:#b3261e; }
   #chat { flex:1; overflow-y:auto; background:#10294e; border-radius:16px; padding:10px;
-          display:flex; flex-direction:column; gap:8px; min-height:120px; }
-  .bubble { max-width:85%; padding:9px 13px; border-radius:16px; line-height:1.55; white-space:pre-wrap; }
+          display:flex; flex-direction:column; gap:8px; min-height:70px; }
+  .bubble { max-width:88%; padding:8px 11px; font-size:14px; border-radius:16px; line-height:1.55; white-space:pre-wrap; }
   .me { align-self:flex-start; background:#1d4e89; border-bottom-right-radius:4px; }
   .noni { align-self:flex-end; background:#173d6b; border-bottom-left-radius:4px; }
   .sys { align-self:center; background:transparent; color:#9fc3ea; font-size:13px; text-align:center; }
   #composer { display:flex; gap:8px; }
   #textInput { flex:1; border-radius:999px; border:1px solid #3a6396; background:#10294e; color:#fff;
-               padding:12px 16px; font-size:16px; }
-  #settings { display:none; overflow-y:auto; background:#10294e; border-radius:16px; padding:14px; }
+               padding:10px 14px; font-size:15px; min-width:0; }
+  #settings { display:none; position:fixed; inset:8px; z-index:20; overflow-y:auto; background:#10294e; border:1px solid #3a6396; border-radius:16px; padding:12px; box-shadow:0 12px 40px rgba(0,0,0,.5); }
   #settings.open { display:block; }
-  #settings label { display:block; margin:12px 0 4px; font-size:14px; color:#cfe4ff; }
-  #settings input, #settings select { width:100%; padding:11px; border-radius:10px; border:1px solid #3a6396;
-               background:#0b1d3a; color:#fff; font-size:15px; }
+  #settings label { display:block; margin:10px 0 4px; font-size:13px; color:#cfe4ff; }
+  #settings input, #settings select { width:100%; padding:9px; border-radius:10px; border:1px solid #3a6396;
+               background:#0b1d3a; color:#fff; font-size:14px; }
   .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
   .hint { font-size:13px; color:#9fc3ea; line-height:1.6; }
   a { color:#7fd0ff; }
@@ -48,7 +48,7 @@
 <body>
 <header>
   <span class="title">نوني لايف 🎙</span>
-  <span>
+  <span class="actions">
     <button id="settingsBtn" class="ghost">الإعدادات</button>
     <button id="exitBtn" class="danger">خروج</button>
   </span>
@@ -67,6 +67,7 @@
 </div>
 
 <section id="settings">
+  <div class="row" style="justify-content:space-between;align-items:center;margin-top:0"><strong>الإعدادات</strong><button id="closeSettings" class="ghost">اقفل ✕</button></div>
   <label>المزود</label>
   <select id="provider">
     <option value="gemini">Gemini Live — صوت فوري</option>
@@ -120,6 +121,7 @@
 
   <div class="row">
     <button id="micTest">اختبر الميك</button>
+    <button id="openAppSettings" class="ghost">إعدادات التطبيق للميك</button>
     <button id="saveSettings">احفظ الإعدادات</button>
     <button id="exitSettings" class="danger">خروج من البرنامج</button>
   </div>
