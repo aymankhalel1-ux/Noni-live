@@ -1,0 +1,58 @@
+{
+  "author": {
+    "name": "Ayman Khalil",
+    "email": "aymankhalel1-ux@users.noreply.github.com"
+  },
+  "build": {
+    "appId": "com.aymankhalil.nonilive",
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "nsis": {
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "Noni-Live-Setup-${version}.exe",
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "oneClick": false,
+      "perMachine": false,
+      "shortcutName": "Noni Live"
+    },
+    "productName": "Noni Live",
+    "win": {
+      "target": "nsis"
+    },
+    "linux": {
+      "target": [
+        "deb",
+        "AppImage"
+      ],
+      "category": "AudioVideo",
+      "artifactName": "Noni-Live-${version}.${ext}",
+      "maintainer": "Ayman Khalil <aymankhalel1-ux@users.noreply.github.com>"
+    },
+    "deb": {
+      "depends": [
+        "libgtk-3-0",
+        "libnss3",
+        "libasound2 | libasound2t64"
+      ]
+    }
+  },
+  "description": "Noni Live — محادثة صوتية فورية خفيفة بالعربي والإنجليزي",
+  "devDependencies": {
+    "electron": "^33.2.1",
+    "electron-builder": "^25.1.8"
+  },
+  "license": "MIT",
+  "main": "src/main.js",
+  "name": "noni-live",
+  "scripts": {
+    "dist": "electron-builder --win nsis",
+    "start": "electron .",
+    "test": "node --test tests/protocol.test.js",
+    "dist:linux": "electron-builder --linux deb AppImage"
+  },
+  "version": "0.1.0",
+  "homepage": "https://github.com/aymankhalel1-ux/Noni-live"
+}
