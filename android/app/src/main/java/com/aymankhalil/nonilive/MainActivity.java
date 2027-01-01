@@ -1,0 +1,274 @@
+package com.aymankhalil.nonilive;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Bundle;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
+import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+
+import androidx.webkit.WebViewAssetLoader;
+
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import java.util.Iterator;
+
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+
+/**
+ * Noni Live Android shell: a WebView served over an https app-assets origin
+ * (secure context, so getUserMedia works), a native microphone permission
+ * grant, Android-Keystore-encrypted API keys, and a small HTTP bridge so
+ * Claude / OpenAI-compatible calls avoid WebView CORS limits.
+ * No command execution anywhere: chat only.
+ */
+public class MainActivity extends Activity {
+    private static final int REQ_MIC = 42;
+    private static final String KEY_ALIAS = "noni-live-keys";
+    private WebView webView;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        webView = new WebView(this);
+        setContentView(webView);
+
+        WebSettings s = webView.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setMediaPlaybackRequiresUserGesture(false);
+        s.setAllowFileAccess(false);
+        s.setAllowContentAccess(false);
+
+        final WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
+                .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
+                .build();
+
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                return loader.shouldInterceptRequest(request.getUrl());
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                String url = request.getUrl().toString();
+                if (url.startsWith("https://appassets.androidplatform.net/")) return false;
+                openExternal(url);
+                return true;
+            }
+        });
+
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onPermissionRequest(final PermissionRequest request) {
+                runOnUiThread(() -> {
+                    boolean wantsAudio = false;
+                    for (String r : request.getResources()) {
+                        if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) wantsAudio = true;
+                    }
+                    if (wantsAudio && checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                            == PackageManager.PERMISSION_GRANTED) {
+                        request.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                    } else {
+                        request.deny();
+                    }
+                });
+            }
+        });
+
+        webView.addJavascriptInterface(new Bridge(), "AndroidBridge");
+
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+        }
+
+        webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");
+    }
+
+    @Override
+    public void onBackPressed() {
+        // Back stops nothing silently: the in-app «خروج» button exits.
+        moveTaskToBack(true);
+    }
+
+    private void openExternal(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (Exception ignored) {
+        }
+    }
+
+    // ---- Keystore-encrypted key storage ------------------------------------
+    private SecretKey secretKey() throws Exception {
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        if (ks.containsAlias(KEY_ALIAS)) {
+            return ((KeyStore.SecretKeyEntry) ks.getEntry(KEY_ALIAS, null)).getSecretKey();
+        }
+        KeyGenerator gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        gen.init(new KeyGenParameterSpec.Builder(KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .build());
+        return gen.generateKey();
+    }
+
+    private String encrypt(String plain) throws Exception {
+        Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+        c.init(Cipher.ENCRYPT_MODE, secretKey());
+        byte[] iv = c.getIV();
+        byte[] body = c.doFinal(plain.getBytes(StandardCharsets.UTF_8));
+        return Base64.encodeToString(iv, Base64.NO_WRAP) + ":"
+                + Base64.encodeToString(body, Base64.NO_WRAP);
+    }
+
+    private String decrypt(String stored) throws Exception {
+        String[] parts = stored.split(":", 2);
+        Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+        c.init(Cipher.DECRYPT_MODE, secretKey(),
+                new GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)));
+        return new String(c.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), StandardCharsets.UTF_8);
+    }
+
+    public class Bridge {
+        private SharedPreferences prefs() {
+            return getSharedPreferences("noni-live", MODE_PRIVATE);
+        }
+
+        @JavascriptInterface
+        public boolean saveKey(String name, String value) {
+            try {
+                if (value == null || value.trim().isEmpty()) {
+                    prefs().edit().remove(name).apply();
+                    return true;
+                }
+                prefs().edit().putString(name, encrypt(value.trim())).apply();
+                return true;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public String getKey(String name) {
+            try {
+                String stored = prefs().getString(name, null);
+                return stored == null ? "" : decrypt(stored);
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public boolean hasKey(String name) {
+            return prefs().contains(name);
+        }
+
+        @JavascriptInterface
+        public void clearKey(String name) {
+            prefs().edit().remove(name).apply();
+        }
+
+        @JavascriptInterface
+        public void openUrl(String url) {
+            runOnUiThread(() -> openExternal(url));
+        }
+
+        @JavascriptInterface
+        public void requestMic() {
+            runOnUiThread(() -> {
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public boolean micGranted() {
+            return checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                    == PackageManager.PERMISSION_GRANTED;
+        }
+
+        @JavascriptInterface
+        public void exitApp() {
+            runOnUiThread(() -> {
+                finishAndRemoveTask();
+                System.exit(0);
+            });
+        }
+
+        /** HTTP bridge: callback receives JSON {status, body} or {error}. */
+        @JavascriptInterface
+        public void http(final String method, final String url, final String headersJson,
+                         final String body, final String callbackId) {
+            new Thread(() -> {
+                String result;
+                try {
+                    HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+                    conn.setRequestMethod(method);
+                    conn.setConnectTimeout(20000);
+                    conn.setReadTimeout(60000);
+                    JSONObject headers = new JSONObject(headersJson == null ? "{}" : headersJson);
+                    Iterator<String> it = headers.keys();
+                    while (it.hasNext()) {
+                        String k = it.next();
+                        conn.setRequestProperty(k, headers.getString(k));
+                    }
+                    if (body != null && !body.isEmpty()) {
+                        conn.setDoOutput(true);
+                        try (OutputStream os = conn.getOutputStream()) {
+                            os.write(body.getBytes(StandardCharsets.UTF_8));
+                        }
+                    }
+                    int status = conn.getResponseCode();
+                    InputStream in = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+                    StringBuilder sb = new StringBuilder();
+                    if (in != null) {
+                        try (BufferedReader br = new BufferedReader(
+                                new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                            String line;
+                            while ((line = br.readLine()) != null) sb.append(line);
+                        }
+                    }
+                    result = new JSONObject().put("status", status).put("body", sb.toString()).toString();
+                } catch (Exception e) {
+                    try {
+                        result = new JSONObject().put("error", String.valueOf(e.getMessage())).toString();
+                    } catch (Exception e2) {
+                        result = "{\"error\":\"unknown\"}";
+                    }
+                }
+                final String payload = result;
+                runOnUiThread(() -> webView.evaluateJavascript(
+                        "window.__bridgeCallback(" + JSONObject.quote(callbackId) + ","
+                                + JSONObject.quote(payload) + ")", null));
+            }).start();
+        }
+    }
+}

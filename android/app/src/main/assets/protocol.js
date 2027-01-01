@@ -1,0 +1,151 @@
+// Pure protocol helpers for Noni Live (Gemini Live + Claude + OpenAI-compatible).
+// Shared by the Android WebView UI and node tests. No execution tools, chat only.
+(function (global) {
+  'use strict';
+
+  var LIVE_MODELS = [
+    'gemini-2.5-flash-native-audio-latest',
+    'gemini-2.5-flash-preview-native-audio-dialog',
+    'gemini-live-2.5-flash-preview',
+    'gemini-2.0-flash-live-001'
+  ];
+
+  function liveUrl(apiKey) {
+    return 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=' +
+      encodeURIComponent(apiKey);
+  }
+
+  function setupMessage(model, voice, language) {
+    var arabic = language !== 'en';
+    return {
+      setup: {
+        model: 'models/' + String(model || LIVE_MODELS[0]).replace(/^models\//, ''),
+        generationConfig: {
+          responseModalities: ['AUDIO'],
+          speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice || 'Aoede' } } }
+        },
+        systemInstruction: {
+          parts: [{
+            text: arabic
+              ? 'انت نوني، مساعدة صوتية ودودة. اتكلمي بالعربي المصري البسيط، ردود قصيرة وواضحة. دي دردشة بس، ما تنفذيش أوامر على الجهاز.'
+              : 'You are Noni, a friendly voice assistant. Keep replies short and clear. Chat only; never claim to run device commands.'
+          }]
+        },
+        inputAudioTranscription: {},
+        outputAudioTranscription: {}
+      }
+    };
+  }
+
+  function audioChunkMessage(base64Pcm16k) {
+    return { realtimeInput: { audio: { mimeType: 'audio/pcm;rate=16000', data: base64Pcm16k } } };
+  }
+
+  function textTurnMessage(text) {
+    return { clientContent: { turns: [{ role: 'user', parts: [{ text: text }] }], turnComplete: true } };
+  }
+
+  function downsampleTo16k(input, inputRate) {
+    if (inputRate === 16000) return input;
+    var ratio = inputRate / 16000;
+    var outLength = Math.floor(input.length / ratio);
+    var out = new Float32Array(outLength);
+    for (var i = 0; i < outLength; i++) {
+      var start = Math.floor(i * ratio);
+      var end = Math.min(input.length, Math.floor((i + 1) * ratio));
+      var sum = 0;
+      for (var j = start; j < end; j++) sum += input[j];
+      out[i] = sum / Math.max(1, end - start);
+    }
+    return out;
+  }
+
+  function floatToPcm16Base64(float32) {
+    var bytes = new Uint8Array(float32.length * 2);
+    for (var i = 0; i < float32.length; i++) {
+      var s = Math.max(-1, Math.min(1, float32[i]));
+      var v = s < 0 ? s * 0x8000 : s * 0x7fff;
+      bytes[i * 2] = v & 0xff;
+      bytes[i * 2 + 1] = (v >> 8) & 0xff;
+    }
+    var bin = '';
+    for (var k = 0; k < bytes.length; k += 8192) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(k, k + 8192));
+    }
+    return btoa(bin);
+  }
+
+  function pcm16Base64ToFloat32(base64) {
+    var bin = atob(base64);
+    var out = new Float32Array(Math.floor(bin.length / 2));
+    for (var i = 0; i < out.length; i++) {
+      var v = bin.charCodeAt(i * 2) | (bin.charCodeAt(i * 2 + 1) << 8);
+      if (v >= 0x8000) v -= 0x10000;
+      out[i] = v / 0x8000;
+    }
+    return out;
+  }
+
+  function levelOf(float32) {
+    var peak = 0;
+    for (var i = 0; i < float32.length; i++) peak = Math.max(peak, Math.abs(float32[i]));
+    return Math.min(1, peak);
+  }
+
+  function liveModelsFrom(listResponse) {
+    var models = (listResponse && listResponse.models) || [];
+    return models.filter(function (m) {
+      var name = String(m.name || '');
+      var methods = m.supportedGenerationMethods || [];
+      return /live|native-audio/.test(name) || methods.indexOf('bidiGenerateContent') !== -1;
+    }).map(function (m) { return String(m.name).replace(/^models\//, ''); });
+  }
+
+  function claudeBody(model, history) {
+    return JSON.stringify({
+      model: model || 'claude-sonnet-4-5',
+      max_tokens: 1024,
+      system: 'انت نوني، مساعدة ودودة. ردي بالعربي المصري البسيط وباختصار. دردشة بس من غير تنفيذ أوامر.',
+      messages: history.slice(-12)
+    });
+  }
+
+  function claudeText(response) {
+    var parts = (response && response.content) || [];
+    return parts.filter(function (p) { return p.type === 'text'; })
+      .map(function (p) { return p.text; }).join('\n').trim();
+  }
+
+  function openAiBody(model, history) {
+    return JSON.stringify({
+      model: model,
+      messages: [{ role: 'system', content: 'انت نوني، مساعدة ودودة. ردي بالعربي المصري البسيط وباختصار.' }]
+        .concat(history.slice(-12))
+    });
+  }
+
+  function openAiText(response) {
+    var choice = response && response.choices && response.choices[0];
+    return (choice && choice.message && choice.message.content || '').trim();
+  }
+
+  var api = {
+    LIVE_MODELS: LIVE_MODELS,
+    liveUrl: liveUrl,
+    setupMessage: setupMessage,
+    audioChunkMessage: audioChunkMessage,
+    textTurnMessage: textTurnMessage,
+    downsampleTo16k: downsampleTo16k,
+    floatToPcm16Base64: floatToPcm16Base64,
+    pcm16Base64ToFloat32: pcm16Base64ToFloat32,
+    levelOf: levelOf,
+    liveModelsFrom: liveModelsFrom,
+    claudeBody: claudeBody,
+    claudeText: claudeText,
+    openAiBody: openAiBody,
+    openAiText: openAiText
+  };
+
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  global.NoniProtocol = api;
+})(typeof window !== 'undefined' ? window : globalThis);

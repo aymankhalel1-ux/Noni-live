@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Noni Live</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, "Segoe UI", Tahoma, sans-serif; background:#0b1d3a; color:#eaf2ff;
+         display:flex; flex-direction:column; height:100dvh; padding:10px; gap:8px; }
+  header { display:flex; align-items:center; justify-content:space-between; }
+  header .title { font-weight:700; font-size:18px; }
+  button { border:0; border-radius:999px; padding:10px 18px; font-size:15px; cursor:pointer;
+           background:#1d4e89; color:#fff; }
+  button:active { opacity:.8; }
+  .danger { background:#b3261e; }
+  .ghost { background:transparent; border:1px solid #3a6396; }
+  #orb { width:110px; height:110px; margin:4px auto; border-radius:50%;
+         background:radial-gradient(circle at 35% 35%, #9be7ff, #2b7fd4 60%, #174a7c);
+         display:flex; align-items:center; justify-content:center; font-size:44px; font-weight:800; color:#fff;
+         transition: transform .15s; }
+  #orb.listening { box-shadow:0 0 0 6px rgba(80,200,255,.35); }
+  #orb.speaking { box-shadow:0 0 0 10px rgba(120,255,190,.35); }
+  #status { text-align:center; min-height:22px; font-size:15px; }
+  #levelWrap { height:8px; background:#123058; border-radius:99px; overflow:hidden; }
+  #level { height:100%; width:0%; background:#57c8ff; transition:width .08s; }
+  #talkBtn { align-self:center; font-size:18px; padding:14px 42px; background:#1f9d6c; }
+  #talkBtn.on { background:#b3261e; }
+  #chat { flex:1; overflow-y:auto; background:#10294e; border-radius:16px; padding:10px;
+          display:flex; flex-direction:column; gap:8px; min-height:120px; }
+  .bubble { max-width:85%; padding:9px 13px; border-radius:16px; line-height:1.55; white-space:pre-wrap; }
+  .me { align-self:flex-start; background:#1d4e89; border-bottom-right-radius:4px; }
+  .noni { align-self:flex-end; background:#173d6b; border-bottom-left-radius:4px; }
+  .sys { align-self:center; background:transparent; color:#9fc3ea; font-size:13px; text-align:center; }
+  #composer { display:flex; gap:8px; }
+  #textInput { flex:1; border-radius:999px; border:1px solid #3a6396; background:#10294e; color:#fff;
+               padding:12px 16px; font-size:16px; }
+  #settings { display:none; overflow-y:auto; background:#10294e; border-radius:16px; padding:14px; }
+  #settings.open { display:block; }
+  #settings label { display:block; margin:12px 0 4px; font-size:14px; color:#cfe4ff; }
+  #settings input, #settings select { width:100%; padding:11px; border-radius:10px; border:1px solid #3a6396;
+               background:#0b1d3a; color:#fff; font-size:15px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
+  .hint { font-size:13px; color:#9fc3ea; line-height:1.6; }
+  a { color:#7fd0ff; }
+</style>
+</head>
+<body>
+<header>
+  <span class="title">نوني لايف 🎙</span>
+  <span>
+    <button id="settingsBtn" class="ghost">الإعدادات</button>
+    <button id="exitBtn" class="danger">خروج</button>
+  </span>
+</header>
+
+<div id="orb">ن</div>
+<div id="status">جاهزة، دوس «ابدأ الكلام» أو اكتب تحت</div>
+<div id="levelWrap"><div id="level"></div></div>
+<button id="talkBtn">ابدأ الكلام</button>
+
+<div id="chat"></div>
+
+<div id="composer">
+  <input id="textInput" type="text" placeholder="اكتب هنا… والرد هيظهر ويتقال بصوت">
+  <button id="sendBtn">ابعت</button>
+</div>
+
+<section id="settings">
+  <label>المزود</label>
+  <select id="provider">
+    <option value="gemini">Gemini Live — صوت فوري</option>
+    <option value="claude">Claude — كتابة ورد صوتي</option>
+    <option value="openai">OpenAI-compatible — كتابة ورد صوتي</option>
+  </select>
+  <p class="hint">الدردشة الصوتية الفورية على Gemini Live بس. Claude وOpenAI ردهم مكتوب ويتقال بصوت الموبايل، عشان تستفيد من حد كل خدمة لوحده.</p>
+
+  <label>مفتاح Gemini <span id="geminiKeyState"></span></label>
+  <input id="geminiKey" type="password" placeholder="الصق المفتاح مرة واحدة" autocomplete="off">
+  <div class="row">
+    <button data-open="https://aistudio.google.com/apikey">هات مفتاح Gemini</button>
+    <button id="testGemini">اختبر الاتصال</button>
+    <button id="clearGemini" class="ghost">امسح المفتاح</button>
+  </div>
+  <label>موديل Gemini Live</label>
+  <select id="geminiModel"></select>
+  <input id="geminiModelManual" type="text" placeholder="أو اكتب اسم موديل بنفسك (اختياري)">
+
+  <label>مفتاح Claude <span id="claudeKeyState"></span></label>
+  <input id="claudeKey" type="password" placeholder="الصق المفتاح مرة واحدة" autocomplete="off">
+  <div class="row">
+    <button data-open="https://console.anthropic.com/settings/keys">هات مفتاح Claude</button>
+    <button id="testClaude">اختبر الاتصال</button>
+    <button id="clearClaude" class="ghost">امسح المفتاح</button>
+  </div>
+  <label>موديل Claude</label>
+  <input id="claudeModel" type="text" value="claude-sonnet-4-5">
+
+  <label>مفتاح OpenAI-compatible <span id="openaiKeyState"></span></label>
+  <input id="openaiKey" type="password" placeholder="الصق المفتاح مرة واحدة" autocomplete="off">
+  <label>رابط الخدمة</label>
+  <input id="openaiBase" type="text" value="https://api.openai.com/v1">
+  <label>الموديل</label>
+  <input id="openaiModel" type="text" placeholder="اسم الموديل">
+  <div class="row">
+    <button data-open="https://platform.openai.com/api-keys">هات مفتاح OpenAI</button>
+    <button id="testOpenai">اختبر الاتصال</button>
+    <button id="clearOpenai" class="ghost">امسح المفتاح</button>
+  </div>
+
+  <label>الصوت</label>
+  <select id="voice">
+    <option>Aoede</option><option>Kore</option><option>Leda</option><option>Zephyr</option>
+    <option>Puck</option><option>Charon</option><option>Fenrir</option><option>Orus</option>
+  </select>
+  <div class="row"><button id="previewVoice">اسمع الصوت قبل الحفظ</button></div>
+
+  <label>اللغة</label>
+  <select id="language"><option value="ar">العربية</option><option value="en">English</option></select>
+
+  <div class="row">
+    <button id="micTest">اختبر الميك</button>
+    <button id="saveSettings">احفظ الإعدادات</button>
+    <button id="exitSettings" class="danger">خروج من البرنامج</button>
+  </div>
+  <p class="hint">المفاتيح بتتحفظ مشفرة على الموبايل نفسه. ما تصوّرش أي مفتاح أبداً وما تبعته لحد.</p>
+</section>
+
+<script src="protocol.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
