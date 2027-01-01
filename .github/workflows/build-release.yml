@@ -1,0 +1,60 @@
+name: Build Windows and Linux Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build and release (for example 0.1.0)"
+        required: true
+        default: "0.1.0"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            build_cmd: npx electron-builder --win nsis --publish never
+          - os: ubuntu-latest
+            build_cmd: npx electron-builder --linux deb AppImage --publish never
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        shell: bash
+        run: npm install --no-audit --no-fund
+
+      - name: Run unit tests
+        shell: bash
+        run: npm test
+
+      - name: Set version
+        shell: bash
+        run: npm version ${{ inputs.version }} --no-git-tag-version --allow-same-version
+
+      - name: Build installer
+        shell: bash
+        run: ${{ matrix.build_cmd }}
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ inputs.version }}
+          name: Noni Live v${{ inputs.version }}
+          files: |
+            dist/*.exe
+            dist/*.deb
+            dist/*.AppImage
+          fail_on_unmatched_files: false
