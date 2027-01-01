@@ -33,20 +33,27 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install SDK packages
-        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.7"
+      - name: Install SDK packages (preinstalled SDK)
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          echo "SDK root: $SDK_ROOT"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f | head -1)"
+          fi
+          echo "sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
       - name: Build debug APK
         working-directory: android
-        run: gradle assembleDebug --stacktrace
+        env:
+          VERSION_NAME: ${{ inputs.version }}
+        run: |
+          chmod +x gradlew
+          VERSION_CODE=$(echo "$VERSION_NAME" | awk -F. '{printf "%d%02d%02d", $1, $2, $3}')
+          echo "Building versionName=$VERSION_NAME versionCode=$VERSION_CODE"
+          ./gradlew assembleDebug -PversionName="$VERSION_NAME" -PversionCode="$VERSION_CODE" --stacktrace
 
       - name: Rename APK
         run: |
@@ -54,10 +61,17 @@ jobs:
           cp android/app/build/outputs/apk/debug/app-debug.apk "dist/Noni-Live-${{ inputs.version }}.apk"
           ls -lh dist
 
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Noni-Live-${{ inputs.version }}
+          path: dist/Noni-Live-${{ inputs.version }}.apk
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ inputs.version }}
           name: Noni Live v${{ inputs.version }}
-          files: dist/*.apk
+          files: dist/Noni-Live-${{ inputs.version }}.apk
           fail_on_unmatched_files: true
+          generate_release_notes: true
