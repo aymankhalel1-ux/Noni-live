@@ -33,7 +33,10 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Iterator;
+import java.util.Set;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -50,6 +53,13 @@ import javax.crypto.spec.GCMParameterSpec;
 public class MainActivity extends Activity {
     private static final int REQ_MIC = 42;
     private static final String KEY_ALIAS = "noni-live-keys";
+    // 0.1.7: the HTTP bridge may only call known provider hosts over https.
+    // Keep in sync with ALLOWED_HOSTS in protocol.js.
+    private static final Set<String> ALLOWED_HOSTS = new HashSet<>(Arrays.asList(
+            "generativelanguage.googleapis.com", "api.anthropic.com", "api.openai.com",
+            "api.groq.com", "openrouter.ai", "api.deepseek.com", "api.mistral.ai",
+            "api.cerebras.ai", "integrate.api.nvidia.com", "models.github.ai",
+            "dashscope-intl.aliyuncs.com"));
     private WebView webView;
     private PermissionRequest pendingPermissionRequest;
     private boolean micDialogShowing = false;
@@ -241,12 +251,17 @@ public class MainActivity extends Activity {
     }
 
     public class Bridge {
+        private boolean validKeyName(String name) {
+            return name != null && name.matches("[a-z0-9_-]{1,32}");
+        }
+
         private SharedPreferences prefs() {
             return getSharedPreferences("noni-live", MODE_PRIVATE);
         }
 
         @JavascriptInterface
         public boolean saveKey(String name, String value) {
+            if (!validKeyName(name)) return false;
             try {
                 if (value == null || value.trim().isEmpty()) {
                     prefs().edit().remove(name).apply();
@@ -261,6 +276,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public String getKey(String name) {
+            if (!validKeyName(name)) return "";
             try {
                 String stored = prefs().getString(name, null);
                 return stored == null ? "" : decrypt(stored);
@@ -271,16 +287,17 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public boolean hasKey(String name) {
-            return prefs().contains(name);
+            return validKeyName(name) && prefs().contains(name);
         }
 
         @JavascriptInterface
         public void clearKey(String name) {
-            prefs().edit().remove(name).apply();
+            if (validKeyName(name)) prefs().edit().remove(name).apply();
         }
 
         @JavascriptInterface
         public void openUrl(String url) {
+            if (url == null || !url.startsWith("https://")) return;
             runOnUiThread(() -> openExternal(url));
         }
 
@@ -322,7 +339,14 @@ public class MainActivity extends Activity {
             new Thread(() -> {
                 String result;
                 try {
-                    HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+                    URL target = new URL(url);
+                    if (!"https".equalsIgnoreCase(target.getProtocol())
+                            || !ALLOWED_HOSTS.contains(target.getHost())
+                            || !("GET".equals(method) || "POST".equals(method))) {
+                        throw new SecurityException("host not allowed: " + target.getHost());
+                    }
+                    HttpURLConnection conn = (HttpURLConnection) target.openConnection();
+                    conn.setInstanceFollowRedirects(false);
                     conn.setRequestMethod(method);
                     conn.setConnectTimeout(20000);
                     conn.setReadTimeout(60000);

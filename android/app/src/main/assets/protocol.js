@@ -1,4 +1,4 @@
-// Pure protocol helpers for Noni Live (Gemini Live + Claude + OpenAI-compatible).
+// Pure protocol helpers for Noni Live 0.1.7 (Gemini Live + Claude + OpenAI-compatible providers).
 // Shared by the Android WebView UI and node tests. No execution tools, chat only.
 (function (global) {
   'use strict';
@@ -177,6 +177,107 @@
     return (choice && choice.message && choice.message.content || '').trim();
   }
 
+
+  // ---- 0.1.7 provider registry (DuckDuckGo-style picker) ------------------
+  // kind: live = Gemini realtime voice; claude = Anthropic Messages API;
+  // openai = OpenAI-compatible /chat/completions + /models (Bearer key).
+  // Manual switching only by default; autoSwitch is OFF unless user turns it on.
+  var PROVIDERS = [
+    { id:'gemini', name:'Gemini Live', kind:'live', desc:'صوت فوري — تكلم وترد عليك بصوتها على طول',
+      baseUrl:'https://generativelanguage.googleapis.com/v1beta',
+      keyUrl:'https://aistudio.google.com/apikey', defaultModel:LIVE_MODELS[0] },
+    { id:'claude', name:'Claude', kind:'claude', desc:'رد مكتوب ذكي ويتقال بصوت الموبايل',
+      baseUrl:'https://api.anthropic.com/v1',
+      keyUrl:'https://console.anthropic.com/settings/keys', defaultModel:'claude-sonnet-4-5' },
+    { id:'openai', name:'OpenAI', kind:'openai', desc:'GPT — رد مكتوب ويتقال بصوت الموبايل',
+      baseUrl:'https://api.openai.com/v1',
+      keyUrl:'https://platform.openai.com/api-keys', defaultModel:'' },
+    { id:'groq', name:'Groq', kind:'openai', desc:'سريع جداً وموديلات مجانية زي GPT-OSS وQwen',
+      baseUrl:'https://api.groq.com/openai/v1',
+      keyUrl:'https://console.groq.com/keys', defaultModel:'openai/gpt-oss-120b' },
+    { id:'openrouter', name:'OpenRouter', kind:'openai', desc:'موديلات مجانية كتير (:free) من مكان واحد',
+      baseUrl:'https://openrouter.ai/api/v1',
+      keyUrl:'https://openrouter.ai/keys', defaultModel:'openrouter/free' },
+    { id:'deepseek', name:'DeepSeek', kind:'openai', desc:'قوي ورخيص — بس الـAPI مدفوع غالباً بعد رصيد تجريبي',
+      baseUrl:'https://api.deepseek.com',
+      keyUrl:'https://platform.deepseek.com/api_keys', defaultModel:'deepseek-chat',
+      warn:'تنبيه: DeepSeek API مدفوع غالباً بعد الرصيد التجريبي، مش مجاني دائم.' },
+    { id:'mistral', name:'Mistral', kind:'openai', desc:'موديلات أوروبية سريعة، وفيها حد مجاني',
+      baseUrl:'https://api.mistral.ai/v1',
+      keyUrl:'https://console.mistral.ai/api-keys', defaultModel:'mistral-small-latest' },
+    { id:'cerebras', name:'Cerebras', kind:'openai', desc:'سرعة عالية جداً — Llama وQwen وGPT-OSS',
+      baseUrl:'https://api.cerebras.ai/v1',
+      keyUrl:'https://cloud.cerebras.ai/', defaultModel:'llama-3.3-70b' },
+    { id:'nvidia', name:'NVIDIA', kind:'openai', desc:'Llama وQwen وMistral بحد مجاني من NVIDIA',
+      baseUrl:'https://integrate.api.nvidia.com/v1',
+      keyUrl:'https://build.nvidia.com/', defaultModel:'meta/llama-3.3-70b-instruct' },
+    { id:'github', name:'GitHub Models', kind:'openai', desc:'موديلات بمفتاح GitHub — ممكن تكون الخدمة اتقفلت',
+      baseUrl:'https://models.github.ai/inference',
+      keyUrl:'https://github.com/settings/personal-access-tokens', defaultModel:'openai/gpt-4o-mini',
+      warn:'تنبيه: تقارير بتقول GitHub Models اتقفلت 30 يوليو 2026 — اختبار الاتصال هيبين الحقيقة.' },
+    { id:'qwen', name:'Qwen', kind:'openai', desc:'موديلات Qwen من Alibaba، فيها حصة مجانية',
+      baseUrl:'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
+      keyUrl:'https://bailian.console.alibabacloud.com/', defaultModel:'qwen-plus',
+      warn:'المفتاح مرتبط بمنطقة سنغافورة (العنوان الدولي) عشان الحصة المجانية.' }
+  ];
+  function providerById(id) {
+    for (var i=0;i<PROVIDERS.length;i++) if (PROVIDERS[i].id===id) return PROVIDERS[i];
+    return PROVIDERS[0];
+  }
+  function trimSlash(u){ return String(u||'').replace(/\/+$/,''); }
+  function chatUrl(provider, baseOverride) {
+    var base = trimSlash(baseOverride || provider.baseUrl);
+    if (provider.kind==='claude') return base + '/messages';
+    return base + '/chat/completions';
+  }
+  function providerModelsUrl(provider, baseOverride) {
+    if (provider.id==='github') return 'https://models.github.ai/catalog/models';
+    var base = trimSlash(baseOverride || provider.baseUrl);
+    return base + '/models';
+  }
+  // Hosts the native bridge may call (https only). Keep in sync with MainActivity.
+  var ALLOWED_HOSTS = ['generativelanguage.googleapis.com','api.anthropic.com','api.openai.com',
+    'api.groq.com','openrouter.ai','api.deepseek.com','api.mistral.ai','api.cerebras.ai',
+    'integrate.api.nvidia.com','models.github.ai','dashscope-intl.aliyuncs.com'];
+  function isAllowedUrl(url) {
+    try {
+      var u = new URL(String(url));
+      return u.protocol==='https:' && ALLOWED_HOSTS.indexOf(u.hostname)!==-1;
+    } catch(e){ return false; }
+  }
+  // Parse an OpenAI-compatible /models (or Claude / GitHub catalog) response.
+  function modelsFromResponse(provider, data) {
+    var list = Array.isArray(data) ? data : ((data && data.data) || []);
+    var out = [];
+    list.forEach(function(m){
+      var id = typeof m==='string' ? m : (m && (m.id || m.name));
+      if (!id) return;
+      id = String(id);
+      if (provider && provider.id==='openrouter' && !(/:free$/.test(id) || id==='openrouter/free')) return;
+      if (out.indexOf(id)===-1) out.push(id);
+    });
+    return out.sort();
+  }
+  function isQuotaFailure(status, body) {
+    return status===429 || /quota|rate.?limit|insufficient|credit|balance|RESOURCE_EXHAUSTED/i.test(String(body||''));
+  }
+  // Order to try when auto-switch is ON: providers after current (wrapping),
+  // only those with a saved key. Text providers only for typed chat fallback
+  // is decided by caller via kinds filter.
+  function autoSwitchOrder(currentId, hasKey, kinds) {
+    var idx = 0;
+    PROVIDERS.forEach(function(p,i){ if(p.id===currentId) idx=i; });
+    var out=[];
+    for (var n=1;n<=PROVIDERS.length;n++){
+      var p=PROVIDERS[(idx+n)%PROVIDERS.length];
+      if (p.id===currentId) continue;
+      if (kinds && kinds.indexOf(p.kind)===-1) continue;
+      if (hasKey && !hasKey(p.id)) continue;
+      out.push(p.id);
+    }
+    return out;
+  }
+
   var api = {
     LIVE_MODELS: LIVE_MODELS,
     liveUrl: liveUrl,
@@ -194,7 +295,16 @@
     claudeBody: claudeBody,
     claudeText: claudeText,
     openAiBody: openAiBody,
-    openAiText: openAiText
+    openAiText: openAiText,
+    PROVIDERS: PROVIDERS,
+    providerById: providerById,
+    chatUrl: chatUrl,
+    providerModelsUrl: providerModelsUrl,
+    ALLOWED_HOSTS: ALLOWED_HOSTS,
+    isAllowedUrl: isAllowedUrl,
+    modelsFromResponse: modelsFromResponse,
+    isQuotaFailure: isQuotaFailure,
+    autoSwitchOrder: autoSwitchOrder
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

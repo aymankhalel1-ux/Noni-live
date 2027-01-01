@@ -8,10 +8,11 @@
   * { box-sizing: border-box; }
   body { margin:0; font-family: system-ui, "Segoe UI", Tahoma, sans-serif; background:#0b1d3a; color:#eaf2ff;
          display:flex; flex-direction:column; height:100dvh; padding:8px; gap:6px; }
-  header { display:flex; align-items:center; justify-content:space-between; }
-  header { gap:8px; flex-wrap:nowrap; } header .title { font-weight:700; font-size:16px; white-space:nowrap; } header .actions { display:flex; gap:6px; flex-wrap:nowrap; }
+  header { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:nowrap; }
+  header .title { font-weight:700; font-size:16px; white-space:nowrap; }
+  header .actions { display:flex; gap:6px; flex-wrap:nowrap; }
   button { border:0; border-radius:999px; padding:8px 14px; font-size:14px; cursor:pointer;
-           background:#1d4e89; color:#fff; }
+           background:#1d4e89; color:#fff; font-family:inherit; }
   button:active { opacity:.8; }
   .danger { background:#b3261e; }
   .ghost { background:transparent; border:1px solid #3a6396; }
@@ -22,24 +23,49 @@
   #orb.listening { box-shadow:0 0 0 6px rgba(80,200,255,.35); }
   #orb.speaking { box-shadow:0 0 0 10px rgba(120,255,190,.35); }
   #status { text-align:center; min-height:20px; font-size:14px; line-height:1.45; }
-  #levelWrap { height:8px; background:#123058; border-radius:99px; overflow:hidden; }
+  #levelWrap { height:8px; background:#123058; border-radius:99px; overflow:hidden; flex:none; }
   #level { height:100%; width:0%; background:#57c8ff; transition:width .08s; }
   #talkBtn { align-self:center; font-size:16px; padding:11px 34px; flex:none; background:#1f9d6c; }
   #talkBtn.on { background:#b3261e; }
+  /* DuckDuckGo-style model picker */
+  #modelPickerBtn { flex:none; width:100%; display:flex; justify-content:space-between; align-items:center;
+                    background:#10294e; border:1px solid #3a6396; border-radius:14px; padding:10px 14px;
+                    font-size:15px; text-align:right; }
+  #modelPickerBtn .cur { font-weight:700; }
+  #modelPickerBtn .curModel { color:#9fc3ea; font-size:12px; display:block; font-weight:400; direction:ltr; text-align:right; }
+  #picker { display:none; position:fixed; inset:8px; z-index:30; overflow-y:auto; background:#10294e;
+            border:1px solid #3a6396; border-radius:16px; padding:12px; box-shadow:0 12px 40px rgba(0,0,0,.5); }
+  #picker.open { display:block; }
+  .pickerItem { width:100%; display:flex; gap:10px; align-items:flex-start; text-align:right;
+                background:#0b1d3a; border:1px solid #24497a; border-radius:14px; padding:11px 12px; margin:8px 0; }
+  .pickerItem.selected { border-color:#57c8ff; background:#123058; }
+  .pickerItem .check { flex:none; width:22px; font-size:17px; color:#57c8ff; }
+  .pickerItem .pname { font-weight:700; font-size:15px; }
+  .pickerItem .pdesc { color:#9fc3ea; font-size:13px; line-height:1.5; }
+  .pickerItem .pmodel { color:#7fa8d4; font-size:12px; direction:ltr; text-align:right; }
+  .pickerItem .nokey { color:#ffb4a8; font-size:12px; }
+  .switchRow { display:flex; justify-content:space-between; align-items:center; gap:10px;
+               background:#0b1d3a; border:1px solid #24497a; border-radius:14px; padding:11px 12px; margin:10px 0; }
+  .switchRow .hint { margin:2px 0 0; }
+  .switchRow input[type=checkbox] { width:26px; height:26px; flex:none; accent-color:#1f9d6c; }
   #chat { flex:1; overflow-y:auto; background:#10294e; border-radius:16px; padding:10px;
           display:flex; flex-direction:column; gap:8px; min-height:70px; }
   .bubble { max-width:88%; padding:8px 11px; font-size:14px; border-radius:16px; line-height:1.55; white-space:pre-wrap; }
   .me { align-self:flex-start; background:#1d4e89; border-bottom-right-radius:4px; }
   .noni { align-self:flex-end; background:#173d6b; border-bottom-left-radius:4px; }
   .sys { align-self:center; background:transparent; color:#9fc3ea; font-size:13px; text-align:center; }
-  #composer { display:flex; gap:8px; }
+  #composer { display:flex; gap:8px; flex:none; }
   #textInput { flex:1; border-radius:999px; border:1px solid #3a6396; background:#10294e; color:#fff;
                padding:10px 14px; font-size:15px; min-width:0; }
   #settings { display:none; position:fixed; inset:8px; z-index:20; overflow-y:auto; background:#10294e; border:1px solid #3a6396; border-radius:16px; padding:12px; box-shadow:0 12px 40px rgba(0,0,0,.5); }
   #settings.open { display:block; }
   #settings label { display:block; margin:10px 0 4px; font-size:13px; color:#cfe4ff; }
-  #settings input, #settings select { width:100%; padding:9px; border-radius:10px; border:1px solid #3a6396;
-               background:#0b1d3a; color:#fff; font-size:14px; }
+  #settings input[type=password], #settings input[type=text], #settings select { width:100%; padding:9px; border-radius:10px; border:1px solid #3a6396;
+               background:#0b1d3a; color:#fff; font-size:14px; margin:3px 0; }
+  details.providerBox { background:#0b1d3a; border:1px solid #24497a; border-radius:14px; padding:8px 12px; margin:8px 0; }
+  details.providerBox summary { cursor:pointer; font-weight:700; font-size:15px; padding:6px 0; line-height:1.5; }
+  details.providerBox summary .pdesc { display:block; font-weight:400; color:#9fc3ea; font-size:12.5px; }
+  .warn { color:#ffd9a8; font-size:13px; line-height:1.6; }
   .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
   .hint { font-size:13px; color:#9fc3ea; line-height:1.6; }
   a { color:#7fd0ff; }
@@ -58,6 +84,10 @@
 <div id="status">جاهزة، دوس «ابدأ الكلام» أو اكتب تحت</div>
 <div id="levelWrap"><div id="level"></div></div>
 <button id="talkBtn">ابدأ الكلام</button>
+<button id="modelPickerBtn" aria-haspopup="true">
+  <span><span class="cur" id="curProviderName">Gemini Live</span><span class="curModel" id="curModelName"></span></span>
+  <span>غيّر النموذج ▾</span>
+</button>
 
 <div id="chat"></div>
 
@@ -66,50 +96,30 @@
   <button id="sendBtn">ابعت</button>
 </div>
 
+<section id="picker" aria-label="اختيار النموذج">
+  <div class="row" style="justify-content:space-between;align-items:center;margin-top:0">
+    <strong>اختر النموذج</strong><button id="closePicker" class="ghost">اقفل ✕</button>
+  </div>
+  <p class="hint">التبديل يدوي: دوس على النموذج اللي عاوزه وهيبقى هو المختار ✓. الصوت الفوري على Gemini Live بس، والباقي رد مكتوب ويتقال بصوت الموبايل.</p>
+  <div id="pickerList"></div>
+  <label class="switchRow">
+    <span><strong>تبديل تلقائي</strong>
+      <span class="hint" style="display:block">مقفول افتراضياً. لو شغّلته وخلص حد النموذج أو فشل، هتجرب المزود اللي بعده اللي له مفتاح محفوظ وتنبهك في فقاعة.</span></span>
+    <input type="checkbox" id="autoSwitch">
+  </label>
+</section>
+
 <section id="settings">
   <div class="row" style="justify-content:space-between;align-items:center;margin-top:0"><strong>الإعدادات</strong><button id="closeSettings" class="ghost">اقفل ✕</button></div>
-  <label>المزود</label>
-  <select id="provider">
-    <option value="gemini">Gemini Live — صوت فوري</option>
-    <option value="claude">Claude — كتابة ورد صوتي</option>
-    <option value="openai">OpenAI-compatible — كتابة ورد صوتي</option>
-  </select>
-  <p class="hint">الدردشة الصوتية الفورية على Gemini Live بس. Claude وOpenAI ردهم مكتوب ويتقال بصوت الموبايل، عشان تستفيد من حد كل خدمة لوحده.</p>
+  <p class="hint">كل مزود له مفتاحه المشفر لوحده على الموبايل. دوس على اسم المزود عشان تفتح إعداداته. «اختبر الاتصال» بيجيب قائمة الموديلات من مفتاحك نفسه، وتقدر تكتب اسم موديل يدوياً.</p>
+  <label class="switchRow">
+    <span><strong>تبديل تلقائي عند فشل/انتهاء الحد</strong>
+      <span class="hint" style="display:block">مقفول افتراضياً — التبديل يدوي من قائمة النماذج.</span></span>
+    <input type="checkbox" id="autoSwitchSettings">
+  </label>
+  <div id="providerSettings"></div>
 
-  <label>مفتاح Gemini <span id="geminiKeyState"></span></label>
-  <input id="geminiKey" type="password" placeholder="الصق المفتاح مرة واحدة" autocomplete="off">
-  <div class="row">
-    <button data-open="https://aistudio.google.com/apikey">هات مفتاح Gemini</button>
-    <button id="testGemini">اختبر الاتصال</button>
-    <button id="clearGemini" class="ghost">امسح المفتاح</button>
-  </div>
-  <label>موديل Gemini Live</label>
-  <select id="geminiModel"></select>
-  <input id="geminiModelManual" type="text" placeholder="أو اكتب اسم موديل بنفسك (اختياري)">
-
-  <label>مفتاح Claude <span id="claudeKeyState"></span></label>
-  <input id="claudeKey" type="password" placeholder="الصق المفتاح مرة واحدة" autocomplete="off">
-  <div class="row">
-    <button data-open="https://console.anthropic.com/settings/keys">هات مفتاح Claude</button>
-    <button id="testClaude">اختبر الاتصال</button>
-    <button id="clearClaude" class="ghost">امسح المفتاح</button>
-  </div>
-  <label>موديل Claude</label>
-  <input id="claudeModel" type="text" value="claude-sonnet-4-5">
-
-  <label>مفتاح OpenAI-compatible <span id="openaiKeyState"></span></label>
-  <input id="openaiKey" type="password" placeholder="الصق المفتاح مرة واحدة" autocomplete="off">
-  <label>رابط الخدمة</label>
-  <input id="openaiBase" type="text" value="https://api.openai.com/v1">
-  <label>الموديل</label>
-  <input id="openaiModel" type="text" placeholder="اسم الموديل">
-  <div class="row">
-    <button data-open="https://platform.openai.com/api-keys">هات مفتاح OpenAI</button>
-    <button id="testOpenai">اختبر الاتصال</button>
-    <button id="clearOpenai" class="ghost">امسح المفتاح</button>
-  </div>
-
-  <label>الصوت</label>
+  <label>صوت Gemini Live</label>
   <select id="voice">
     <option>Aoede</option><option>Kore</option><option>Leda</option><option>Zephyr</option>
     <option>Puck</option><option>Charon</option><option>Fenrir</option><option>Orus</option>
@@ -125,7 +135,7 @@
     <button id="saveSettings">احفظ الإعدادات</button>
     <button id="exitSettings" class="danger">خروج من البرنامج</button>
   </div>
-  <p class="hint">المفاتيح بتتحفظ مشفرة على الموبايل نفسه. ما تصوّرش أي مفتاح أبداً وما تبعته لحد.</p>
+  <p class="hint">المفاتيح بتتحفظ مشفرة على الموبايل نفسه، كل مفتاح لوحده. ما تصوّرش أي مفتاح أبداً وما تبعته لحد.</p>
 </section>
 
 <script src="protocol.js"></script>

@@ -1,4 +1,4 @@
-// Noni Live Android UI: Gemini Live voice chat + typed chat, chat rectangle,
+// Noni Live Android 0.1.7 UI: model picker + Gemini Live voice + typed chat,
 // encrypted keys via AndroidBridge (Keystore). Chat only, no execution.
 (function () {
   'use strict';
@@ -23,41 +23,196 @@
     });
   }
 
-  // ---- settings ------------------------------------------------------------
+  // ---- settings / providers (0.1.7) ---------------------------------------
   var settings = JSON.parse(localStorage.getItem('noni-live-settings') || '{}');
-  function saveSettingsLocal() {
-    settings.provider = $('provider').value;
-    settings.geminiModel = $('geminiModel').value;
-    settings.geminiModelManual = $('geminiModelManual').value.trim();
-    settings.claudeModel = $('claudeModel').value.trim();
-    settings.openaiBase = $('openaiBase').value.trim();
-    settings.openaiModel = $('openaiModel').value.trim();
-    settings.voice = $('voice').value;
-    settings.language = $('language').value;
-    localStorage.setItem('noni-live-settings', JSON.stringify(settings));
+  // Migrate 0.1.6 flat fields into per-provider maps.
+  settings.models = settings.models || {};
+  settings.manualModels = settings.manualModels || {};
+  settings.bases = settings.bases || {};
+  settings.discovered = settings.discovered || {};
+  if (settings.geminiModel && !settings.models.gemini) settings.models.gemini = settings.geminiModel;
+  if (settings.geminiModelManual && !settings.manualModels.gemini) settings.manualModels.gemini = settings.geminiModelManual;
+  if (settings.claudeModel && !settings.manualModels.claude) settings.manualModels.claude = settings.claudeModel;
+  if (settings.openaiModel && !settings.manualModels.openai) settings.manualModels.openai = settings.openaiModel;
+  if (settings.openaiBase && !settings.bases.openai) settings.bases.openai = settings.openaiBase;
+  if (Array.isArray(settings.geminiLiveModels) && !settings.discovered.gemini)
+    settings.discovered.gemini = settings.geminiLiveModels;
+  if (!settings.provider || !P.PROVIDERS.some(function (x) { return x.id === settings.provider; }))
+    settings.provider = 'gemini';
+  if (typeof settings.autoSwitch !== 'boolean') settings.autoSwitch = false; // OFF by default
+
+  function persist() { localStorage.setItem('noni-live-settings', JSON.stringify(settings)); }
+  function currentProviderId() { return settings.provider; }
+  function baseOf(id) {
+    var prov = P.providerById(id);
+    return String(settings.bases[id] || prov.baseUrl).replace(/\/+$/, '');
+  }
+  function manualOf(id) { return String(settings.manualModels[id] || '').trim(); }
+  function modelOf(id) {
+    return manualOf(id) || settings.models[id] || P.providerById(id).defaultModel || '';
   }
   function keyOf(name) { return bridge ? String(bridge.getKey(name) || '').trim() : ''; }
-  function refreshKeyStates() {
-    [['gemini', 'geminiKeyState'], ['claude', 'claudeKeyState'], ['openai', 'openaiKeyState']]
-      .forEach(function (pair) {
-        $(pair[1]).textContent = bridge && bridge.hasKey(pair[0]) ? '— محفوظ مشفر ✅' : '— مش محفوظ';
-      });
+  function hasKey(id) { return !!(bridge && bridge.hasKey(id)); }
+
+  function collectFromDom() {
+    P.PROVIDERS.forEach(function (prov) {
+      var sel = $('model-' + prov.id), man = $('manual-' + prov.id), base = $('base-' + prov.id);
+      if (sel && sel.value) settings.models[prov.id] = sel.value;
+      if (man) settings.manualModels[prov.id] = man.value.trim();
+      if (base) settings.bases[prov.id] = base.value.trim();
+    });
+    settings.voice = $('voice').value;
+    settings.language = $('language').value;
   }
-  var discoveredModels = Array.isArray(settings.geminiLiveModels)
-    ? settings.geminiLiveModels : [];
-  function fillModels(models) {
-    var sel = $('geminiModel');
-    var keep = sel.value || settings.geminiModel;
+  function saveSettingsLocal() { collectFromDom(); persist(); refreshPicker(); }
+
+  // ---- model picker (DuckDuckGo style) + provider accordions ---------------
+  function refreshPicker() {
+    var prov = P.providerById(currentProviderId());
+    $('curProviderName').textContent = prov.name;
+    $('curModelName').textContent = modelOf(prov.id) || 'اختار موديل من الإعدادات';
+    $('autoSwitch').checked = !!settings.autoSwitch;
+    $('autoSwitchSettings').checked = !!settings.autoSwitch;
+    var list = $('pickerList');
+    list.innerHTML = '';
+    P.PROVIDERS.forEach(function (pr) {
+      var b = document.createElement('button');
+      b.className = 'pickerItem' + (pr.id === currentProviderId() ? ' selected' : '');
+      b.setAttribute('data-provider', pr.id);
+      var check = document.createElement('span');
+      check.className = 'check';
+      check.textContent = pr.id === currentProviderId() ? '✓' : '';
+      var body = document.createElement('span');
+      var name = document.createElement('span'); name.className = 'pname'; name.textContent = pr.name;
+      var desc = document.createElement('span'); desc.className = 'pdesc'; desc.style.display = 'block';
+      desc.textContent = pr.desc;
+      var model = document.createElement('span'); model.className = 'pmodel'; model.style.display = 'block';
+      model.textContent = modelOf(pr.id);
+      body.appendChild(name); body.appendChild(desc); body.appendChild(model);
+      if (!hasKey(pr.id)) {
+        var nk = document.createElement('span'); nk.className = 'nokey'; nk.style.display = 'block';
+        nk.textContent = 'مفيش مفتاح محفوظ — حطه من الإعدادات';
+        body.appendChild(nk);
+      }
+      b.appendChild(check); b.appendChild(body);
+      b.addEventListener('click', function () { selectProvider(pr.id, true); });
+      list.appendChild(b);
+    });
+    refreshKeyStates();
+  }
+  function selectProvider(id, announce) {
+    var wasLive = currentProviderId() === 'gemini';
+    settings.provider = id;
+    persist();
+    if (wasLive && id !== 'gemini' && typeof stopTalking === 'function' && talking) stopTalking();
+    $('picker').classList.remove('open');
+    refreshPicker();
+    if (announce) {
+      var prov = P.providerById(id);
+      bubble('النموذج المختار دلوقتي: ' + prov.name +
+        (modelOf(id) ? ' (' + modelOf(id) + ')' : '') +
+        (hasKey(id) ? '' : ' — لسه محتاج تحط مفتاحه في الإعدادات'), 'sys');
+      setStatus(id === 'gemini' ? 'جاهزة، دوس «ابدأ الكلام» أو اكتب تحت'
+        : 'جاهزة، اكتب تحت والرد هيظهر ويتقال بصوت');
+    }
+  }
+  function setAutoSwitch(on) {
+    settings.autoSwitch = !!on;
+    persist();
+    $('autoSwitch').checked = !!on;
+    $('autoSwitchSettings').checked = !!on;
+    bubble(on ? 'التبديل التلقائي اشتغل: لو خلص حد النموذج أو فشل هجرب اللي بعده اللي له مفتاح وأنبهك.'
+              : 'التبديل التلقائي اتقفل — التبديل يدوي بس.', 'sys');
+  }
+
+  function fillModelSelect(id) {
+    var sel = $('model-' + id);
+    if (!sel) return;
+    var prov = P.providerById(id);
+    var models = settings.discovered[id] && settings.discovered[id].length
+      ? settings.discovered[id]
+      : (id === 'gemini' ? P.LIVE_MODELS : (prov.defaultModel ? [prov.defaultModel] : []));
+    var keep = settings.models[id] || prov.defaultModel;
     sel.innerHTML = '';
-    (models && models.length ? models : P.LIVE_MODELS).forEach(function (m) {
+    models.forEach(function (m) {
       var o = document.createElement('option');
       o.value = m; o.textContent = m;
       sel.appendChild(o);
     });
-    if (keep && Array.prototype.some.call(sel.options, function (o) { return o.value === keep; }))
-      sel.value = keep;
+    if (keep && models.indexOf(keep) !== -1) sel.value = keep;
+    else if (models.length) { sel.value = models[0]; settings.models[id] = models[0]; }
   }
-  // List ALL models for the key (paginated, pageSize=200, header auth —
+  function refreshKeyStates() {
+    P.PROVIDERS.forEach(function (prov) {
+      var el = $('keyState-' + prov.id);
+      if (el) el.textContent = hasKey(prov.id) ? '— محفوظ مشفر ✅' : '— مش محفوظ';
+      var mark = $('selMark-' + prov.id);
+      if (mark) mark.textContent = prov.id === currentProviderId() ? ' ✓ المختار' : '';
+    });
+  }
+  function buildProviderSettings() {
+    var host = $('providerSettings');
+    host.innerHTML = '';
+    P.PROVIDERS.forEach(function (prov) {
+      var box = document.createElement('details');
+      box.className = 'providerBox';
+      box.id = 'box-' + prov.id;
+      var sum = document.createElement('summary');
+      sum.textContent = prov.name;
+      var mark = document.createElement('span'); mark.id = 'selMark-' + prov.id;
+      var desc = document.createElement('span'); desc.className = 'pdesc'; desc.textContent = prov.desc;
+      sum.appendChild(mark); sum.appendChild(desc);
+      box.appendChild(sum);
+      if (prov.warn) {
+        var w = document.createElement('p'); w.className = 'warn'; w.textContent = prov.warn;
+        box.appendChild(w);
+      }
+      var label = document.createElement('label');
+      label.textContent = 'مفتاح ' + prov.name + ' ';
+      var state = document.createElement('span'); state.id = 'keyState-' + prov.id;
+      label.appendChild(state);
+      box.appendChild(label);
+      var key = document.createElement('input');
+      key.type = 'password'; key.id = 'key-' + prov.id;
+      key.placeholder = 'الصق المفتاح مرة واحدة'; key.autocomplete = 'off';
+      box.appendChild(key);
+      if (prov.kind === 'openai') {
+        var bl = document.createElement('label'); bl.textContent = 'رابط الخدمة';
+        var base = document.createElement('input');
+        base.type = 'text'; base.id = 'base-' + prov.id; base.value = baseOf(prov.id);
+        base.setAttribute('dir', 'ltr');
+        box.appendChild(bl); box.appendChild(base);
+      }
+      var ml = document.createElement('label');
+      ml.textContent = prov.id === 'gemini' ? 'موديل Gemini Live' : 'الموديل (من مفتاحك بعد اختبار الاتصال)';
+      var sel = document.createElement('select'); sel.id = 'model-' + prov.id;
+      var man = document.createElement('input');
+      man.type = 'text'; man.id = 'manual-' + prov.id;
+      man.placeholder = 'أو اكتب اسم موديل بنفسك (اختياري — بيسبق القائمة)';
+      man.value = manualOf(prov.id);
+      box.appendChild(ml); box.appendChild(sel); box.appendChild(man);
+      var row = document.createElement('div'); row.className = 'row';
+      [['هات مفتاح ' + prov.name, function () { if (bridge) bridge.openUrl(prov.keyUrl); }],
+       ['اختبر الاتصال', function () { testProvider(prov.id); }],
+       ['اختار ده ✓', function () { selectProvider(prov.id, true); }],
+       ['امسح المفتاح', function () {
+          if (bridge) bridge.clearKey(prov.id);
+          refreshPicker();
+          bubble('اتمسح مفتاح ' + prov.name, 'sys');
+        }]].forEach(function (pair) {
+        var btn = document.createElement('button');
+        btn.textContent = pair[0];
+        if (pair[0].indexOf('امسح') === 0) btn.className = 'ghost';
+        btn.addEventListener('click', pair[1]);
+        row.appendChild(btn);
+      });
+      box.appendChild(row);
+      host.appendChild(box);
+      fillModelSelect(prov.id);
+    });
+  }
+
+  // List ALL Gemini models for the key (paginated, pageSize=200, header auth —
   // exactly like desktop), keep the Live ones, persist and populate.
   function fetchGeminiLiveModels(key) {
     var all = [], token = '', pages = 0;
@@ -67,32 +222,81 @@
           if (res.error || res.status >= 400) {
             var e = new Error('HTTP ' + (res.status || '') + ' ' +
               String(res.error || res.body || '').slice(0, 200));
-            e.name = 'LiveConnectionError'; e.isLive = true;
+            e.name = 'LiveConnectionError'; e.isLive = true; e.status = res.status;
             throw e;
           }
           var data = JSON.parse(res.body);
           all = all.concat(data.models || []);
           token = data.nextPageToken || '';
           if (token && ++pages < 5) return next();
-          discoveredModels = P.liveModelsFrom(all);
-          settings.geminiLiveModels = discoveredModels;
-          localStorage.setItem('noni-live-settings', JSON.stringify(settings));
-          fillModels(discoveredModels);
-          return discoveredModels;
+          settings.discovered.gemini = P.liveModelsFrom(all);
+          settings.geminiLiveModels = settings.discovered.gemini;
+          persist();
+          fillModelSelect('gemini');
+          refreshPicker();
+          return settings.discovered.gemini;
         });
     }
     return next();
   }
+  function authHeaders(prov, key) {
+    if (prov.kind === 'claude') return {
+      'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01' };
+    var h = { 'content-type': 'application/json', 'authorization': 'Bearer ' + key };
+    if (prov.id === 'openrouter') { h['x-title'] = 'Noni Live'; }
+    return h;
+  }
+  // Test connection = fetch the model list with the user's own key and fill it.
+  function testProvider(id) {
+    collectFromDom();
+    var prov = P.providerById(id);
+    var key = ($('key-' + id) && $('key-' + id).value.trim()) || keyOf(id);
+    if (!key) { bubble('حط مفتاح ' + prov.name + ' الأول.', 'sys'); return Promise.resolve(false); }
+    bubble('بختبر اتصال ' + prov.name + '…', 'sys');
+    if (id === 'gemini') {
+      return fetchGeminiLiveModels(key).then(function (models) {
+        bubble('اتصال Gemini شغال ✅ موديلات Live المتاحة لمفتاحك (' + models.length + '): ' +
+          (models.length ? models.join('، ')
+            : 'مفيش موديل Live ظاهر لمفتاحك — هيتجرب الاحتياطي، ولو فشل يبقى المفتاح أو الحد المجاني'), 'sys');
+        return true;
+      }).catch(function (err) {
+        bubble('اختبار Gemini فشل: ' + ((err && err.message) || err), 'sys');
+        return false;
+      });
+    }
+    var url = P.providerModelsUrl(prov, baseOf(id));
+    if (!P.isAllowedUrl(url)) {
+      bubble('الرابط ده مش في قائمة الخدمات المعروفة (https بس): ' + url, 'sys');
+      return Promise.resolve(false);
+    }
+    return http('GET', url, authHeaders(prov, key), '').then(function (res) {
+      if (res.error || res.status >= 400) {
+        bubble('اختبار ' + prov.name + ' فشل: ' + (res.error || ('HTTP ' + res.status)) +
+          (prov.warn ? ' — ' + prov.warn : ''), 'sys');
+        return false;
+      }
+      var models = [];
+      try { models = P.modelsFromResponse(prov, JSON.parse(res.body)); } catch (e) {}
+      if (models.length) {
+        settings.discovered[id] = models;
+        if (!settings.models[id] || models.indexOf(settings.models[id]) === -1)
+          settings.models[id] = models[0];
+        persist();
+        fillModelSelect(id);
+        refreshPicker();
+      }
+      bubble('اتصال ' + prov.name + ' شغال ✅' +
+        (models.length ? ' الموديلات المتاحة لمفتاحك (' + models.length + '): ' +
+          models.slice(0, 12).join('، ') + (models.length > 12 ? '…' : '')
+          : ' بس قائمة الموديلات فاضية — اكتب اسم موديل يدوياً'), 'sys');
+      return true;
+    });
+  }
   function restore() {
-    fillModels(discoveredModels);
-    if (settings.provider) $('provider').value = settings.provider;
-    if (settings.geminiModelManual) $('geminiModelManual').value = settings.geminiModelManual;
-    if (settings.claudeModel) $('claudeModel').value = settings.claudeModel;
-    if (settings.openaiBase) $('openaiBase').value = settings.openaiBase;
-    if (settings.openaiModel) $('openaiModel').value = settings.openaiModel;
+    buildProviderSettings();
     if (settings.voice) $('voice').value = settings.voice;
     if (settings.language) $('language').value = settings.language;
-    refreshKeyStates();
+    refreshPicker();
   }
 
   // ---- chat UI -------------------------------------------------------------
@@ -275,9 +479,9 @@
   var pendingUserBubble = null, pendingNoniBubble = null;
 
   function chosenGeminiModels() {
-    var manual = $('geminiModelManual').value.trim().replace(/^models\//, '');
+    var manual = manualOf('gemini').replace(/^models\//, '');
     var list = [];
-    [manual, $('geminiModel').value].concat(discoveredModels, P.LIVE_MODELS)
+    [manual, settings.models.gemini].concat(settings.discovered.gemini || [], P.LIVE_MODELS)
       .forEach(function (m) { if (m && list.indexOf(m) === -1) list.push(m); });
     return list;
   }
@@ -292,7 +496,7 @@
     }
     // Populate candidates from the key itself first (desktop behaviour);
     // a list failure must not block trying the fallback models.
-    var prepare = discoveredModels.length
+    var prepare = (settings.discovered.gemini || []).length
       ? Promise.resolve()
       : fetchGeminiLiveModels(key).catch(function () { return null; });
     return prepare.then(function () { return connectWithModel(key, opts, 0, null); });
@@ -410,8 +614,8 @@
   }
   $('talkBtn').addEventListener('click', function () {
     if (talking) { stopTalking(); return; }
-    if ($('provider').value !== 'gemini') {
-      bubble('الصوت الفوري على Gemini Live بس — غيّر المزود في الإعدادات أو اكتب تحت.', 'sys');
+    if (currentProviderId() !== 'gemini') {
+      bubble('الصوت الفوري على Gemini Live بس — اختار Gemini Live من قائمة النماذج أو اكتب تحت.', 'sys');
       return;
     }
     saveSettingsLocal();
@@ -436,6 +640,42 @@
   });
 
   // ---- typed chat ----------------------------------------------------------
+  // One attempt on a text provider; resolves reply text or throws {status,quota}.
+  function attemptTextProvider(id) {
+    var prov = P.providerById(id);
+    var key = keyOf(id);
+    var model = modelOf(id);
+    if (!key) {
+      var e1 = new Error('حط مفتاح ' + prov.name + ' الأول في الإعدادات.');
+      e1.noKey = true; return Promise.reject(e1);
+    }
+    if (!model) {
+      var e2 = new Error('اختار موديل ' + prov.name + ' من الإعدادات (اختبر الاتصال عشان القائمة تتعبّى) أو اكتب اسم موديل يدوياً.');
+      e2.noKey = true; return Promise.reject(e2);
+    }
+    var url = P.chatUrl(prov, baseOf(id));
+    if (!P.isAllowedUrl(url)) {
+      var e3 = new Error('رابط ' + prov.name + ' مش في قائمة الخدمات المعروفة (https بس): ' + url);
+      e3.noKey = true; return Promise.reject(e3);
+    }
+    var body = prov.kind === 'claude' ? P.claudeBody(model, history) : P.openAiBody(model, history);
+    return http('POST', url, authHeaders(prov, key), body).then(function (res) {
+      if (res.error || res.status >= 400) {
+        var err = new Error(prov.name + ' رد بخطأ: ' + (res.error || ('HTTP ' + res.status)) +
+          (P.isQuotaFailure(res.status, res.body) ? ' (الحد/الرصيد خلص غالباً)' : ''));
+        err.status = res.status;
+        err.quota = P.isQuotaFailure(res.status, res.body);
+        throw err;
+      }
+      var reply = '';
+      try {
+        var data = JSON.parse(res.body);
+        reply = prov.kind === 'claude' ? P.claudeText(data) : P.openAiText(data);
+      } catch (e) {}
+      if (!reply) throw new Error(prov.name + ' رد من غير نص.');
+      return reply;
+    });
+  }
   function sendTyped() {
     var text = $('textInput').value.trim();
     if (!text) return;
@@ -443,70 +683,86 @@
     bubble(text, 'me');
     history.push({ role: 'user', content: text });
     saveSettingsLocal();
-    var provider = $('provider').value;
+    var provider = currentProviderId();
 
     if (provider === 'gemini') {
       var send = function (s) {
         pendingNoniBubble = null;
         s.ws.send(JSON.stringify(P.textTurnMessage(text)));
       };
-      if (session && session.ws.readyState === WebSocket.OPEN) send(session);
-      else connectLive({ onReady: send }).catch(function (err) {
-        bubble((err && err.message) ||
-          'مش قادرة أوصل لـGemini Live — اختبر الاتصال من الإعدادات.', 'sys');
+      if (session && session.ws.readyState === WebSocket.OPEN) { send(session); return; }
+      connectLive({ onReady: send }).catch(function (err) {
+        if (settings.autoSwitch) {
+          bubble('Gemini Live فشل — التبديل التلقائي شغال، بجرب مزود مكتوب له مفتاح…', 'sys');
+          tryTextChain(P.autoSwitchOrder('gemini', hasKey, ['claude', 'openai']), err);
+        } else {
+          bubble((err && err.message) ||
+            'مش قادرة أوصل لـGemini Live — اختبر الاتصال من الإعدادات.', 'sys');
+        }
       });
       return;
     }
-
     setStatus('بتفكر…');
-    var done = function (reply) {
-      if (reply) {
-        bubble(reply, 'noni');
-        history.push({ role: 'assistant', content: reply });
-        speakDevice(reply);
-      }
+    tryTextChain([provider].concat(
+      settings.autoSwitch ? P.autoSwitchOrder(provider, hasKey, ['claude', 'openai']) : []), null);
+  }
+  // Manual by default: chain has one provider. Auto-switch ON: on failure/quota
+  // try the next provider that has a key, with a bubble notice, and select it.
+  function tryTextChain(chain, lastErr) {
+    if (!chain.length) {
+      bubble(lastErr ? (lastErr.message || String(lastErr)) +
+          (settings.autoSwitch ? ' — ومفيش مزود تاني له مفتاح محفوظ أجربه.' : '')
+        : 'مفيش مزود متاح.', 'sys');
       setStatus('جاهزة');
-    };
-    if (provider === 'claude') {
-      var ck = keyOf('claude');
-      if (!ck) { bubble('حط مفتاح Claude الأول في الإعدادات.', 'sys'); return; }
-      http('POST', 'https://api.anthropic.com/v1/messages', {
-        'content-type': 'application/json',
-        'x-api-key': ck,
-        'anthropic-version': '2023-06-01'
-      }, P.claudeBody($('claudeModel').value.trim(), history)).then(function (res) {
-        if (res.error || res.status >= 400) {
-          bubble('Claude رد بخطأ: ' + (res.error || res.status), 'sys'); setStatus('جاهزة'); return;
-        }
-        done(P.claudeText(JSON.parse(res.body)));
-      });
-    } else {
-      var ok = keyOf('openai');
-      var base = $('openaiBase').value.trim().replace(/\/$/, '');
-      if (!ok || !$('openaiModel').value.trim()) {
-        bubble('حط مفتاح وموديل OpenAI-compatible الأول في الإعدادات.', 'sys'); return;
-      }
-      http('POST', base + '/chat/completions', {
-        'content-type': 'application/json',
-        'authorization': 'Bearer ' + ok
-      }, P.openAiBody($('openaiModel').value.trim(), history)).then(function (res) {
-        if (res.error || res.status >= 400) {
-          bubble('الخدمة ردت بخطأ: ' + (res.error || res.status), 'sys'); setStatus('جاهزة'); return;
-        }
-        done(P.openAiText(JSON.parse(res.body)));
-      });
+      return;
     }
+    var id = chain[0];
+    var prov = P.providerById(id);
+    attemptTextProvider(id).then(function (reply) {
+      if (id !== currentProviderId()) {
+        settings.provider = id;
+        persist();
+        refreshPicker();
+        bubble('بدّلت تلقائياً إلى ' + prov.name + ' (' + modelOf(id) + ') ✅', 'sys');
+      }
+      bubble(reply, 'noni');
+      history.push({ role: 'assistant', content: reply });
+      speakDevice(reply);
+      setStatus('جاهزة');
+    }).catch(function (err) {
+      if (settings.autoSwitch && chain.length > 1 && !err.noKey) {
+        bubble(prov.name + ' فشل' + (err.quota ? ' (الحد خلص)' : '') +
+          ' — بجرب ' + P.providerById(chain[1]).name + '…', 'sys');
+        tryTextChain(chain.slice(1), err);
+      } else {
+        bubble(err.message || String(err), 'sys');
+        setStatus('جاهزة');
+      }
+    });
   }
   $('sendBtn').addEventListener('click', sendTyped);
   $('textInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') sendTyped(); });
 
-  // ---- settings actions ----------------------------------------------------
+  // ---- settings / picker actions ------------------------------------------
+  $('modelPickerBtn').addEventListener('click', function () {
+    collectFromDom(); persist(); refreshPicker();
+    $('picker').classList.add('open');
+    $('picker').scrollTop = 0;
+  });
+  $('closePicker').addEventListener('click', function () {
+    $('picker').classList.remove('open');
+  });
+  $('autoSwitch').addEventListener('change', function () { setAutoSwitch($('autoSwitch').checked); });
+  $('autoSwitchSettings').addEventListener('change', function () {
+    setAutoSwitch($('autoSwitchSettings').checked);
+  });
   $('settingsBtn').addEventListener('click', function () {
     $('settings').classList.toggle('open');
     $('settings').scrollTop = 0;
-    refreshKeyStates();
+    refreshPicker();
   });
   $('closeSettings').addEventListener('click', function () {
+    saveSettingsLocal();
     $('settings').classList.remove('open');
   });
   $('openAppSettings').addEventListener('click', function () {
@@ -519,60 +775,17 @@
   }
   $('exitBtn').addEventListener('click', exitApp);
   $('exitSettings').addEventListener('click', exitApp);
-  document.querySelectorAll('[data-open]').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      if (bridge) bridge.openUrl(btn.getAttribute('data-open'));
-    });
-  });
   $('saveSettings').addEventListener('click', function () {
-    if (!bridge) return;
-    [['geminiKey', 'gemini'], ['claudeKey', 'claude'], ['openaiKey', 'openai']].forEach(function (pair) {
-      var v = $(pair[0]).value.trim();
-      if (v) { bridge.saveKey(pair[1], v); $(pair[0]).value = ''; }
+    if (!bridge) { bubble('الحفظ المشفر محتاج التطبيق نفسه.', 'sys'); return; }
+    var saved = 0;
+    P.PROVIDERS.forEach(function (prov) {
+      var input = $('key-' + prov.id);
+      var v = input ? input.value.trim() : '';
+      if (v) { if (bridge.saveKey(prov.id, v)) saved++; input.value = ''; }
     });
     saveSettingsLocal();
-    refreshKeyStates();
-    bubble('اتحفظت الإعدادات والمفاتيح مشفرة ✅', 'sys');
-  });
-  [['clearGemini', 'gemini'], ['clearClaude', 'claude'], ['clearOpenai', 'openai']].forEach(function (pair) {
-    $(pair[0]).addEventListener('click', function () {
-      if (bridge) bridge.clearKey(pair[1]);
-      refreshKeyStates();
-    });
-  });
-
-  $('testGemini').addEventListener('click', function () {
-    var key = $('geminiKey').value.trim() || keyOf('gemini');
-    if (!key) { bubble('حط مفتاح Gemini الأول.', 'sys'); return; }
-    bubble('بختبر اتصال Gemini…', 'sys');
-    fetchGeminiLiveModels(key).then(function (models) {
-      bubble('اتصال Gemini شغال ✅ موديلات Live المتاحة لمفتاحك (' + models.length + '): ' +
-        (models.length ? models.join('، ')
-          : 'مفيش موديل Live ظاهر لمفتاحك — هيتجرب الاحتياطي، ولو فشل يبقى المفتاح أو الحد المجاني'), 'sys');
-    }).catch(function (err) {
-      bubble('اختبار Gemini فشل: ' + ((err && err.message) || err), 'sys');
-    });
-  });
-  $('testClaude').addEventListener('click', function () {
-    var key = $('claudeKey').value.trim() || keyOf('claude');
-    if (!key) { bubble('حط مفتاح Claude الأول.', 'sys'); return; }
-    http('GET', 'https://api.anthropic.com/v1/models', {
-      'x-api-key': key, 'anthropic-version': '2023-06-01'
-    }, '').then(function (res) {
-      bubble(res.error || res.status >= 400
-        ? 'اختبار Claude فشل: ' + (res.error || res.status)
-        : 'اتصال Claude شغال ✅', 'sys');
-    });
-  });
-  $('testOpenai').addEventListener('click', function () {
-    var key = $('openaiKey').value.trim() || keyOf('openai');
-    var base = $('openaiBase').value.trim().replace(/\/$/, '');
-    if (!key) { bubble('حط المفتاح الأول.', 'sys'); return; }
-    http('GET', base + '/models', { 'authorization': 'Bearer ' + key }, '').then(function (res) {
-      bubble(res.error || res.status >= 400
-        ? 'اختبار الخدمة فشل: ' + (res.error || res.status)
-        : 'الاتصال شغال ✅', 'sys');
-    });
+    refreshPicker();
+    bubble('اتحفظت الإعدادات' + (saved ? ' و' + saved + ' مفتاح مشفر' : '') + ' ✅', 'sys');
   });
 
   $('previewVoice').addEventListener('click', function () {

@@ -74,8 +74,8 @@ test('mic permission flow and compact UI regressions', () => {
   assert.match(html, /position:fixed; inset:8px/);
   assert.match(html, /id="closeSettings"/);
   assert.match(html, /width:76px; height:76px/);
-  assert.match(gradle, /versionCode 16/);
-  assert.match(gradle, /versionName "0\.1\.6"/);
+  assert.match(gradle, /versionCode 17/);
+  assert.match(gradle, /versionName "0\.1\.7"/);
 });
 
 test('0.1.6 protocol matches working desktop (diff regression)', () => {
@@ -128,4 +128,94 @@ test('live models filter: paginated array, excludes translate/transcribe, sorted
   ]);
   assert.deepEqual(models,
     ['gemini-2.5-flash-native-audio-latest', 'gemini-3.8-live']);
+});
+
+test('0.1.7 providers: registry, urls, warnings, whitelist', () => {
+  const ids = P.PROVIDERS.map(p => p.id);
+  assert.deepEqual(ids, ['gemini','claude','openai','groq','openrouter','deepseek',
+    'mistral','cerebras','nvidia','github','qwen']);
+  for (const p of P.PROVIDERS) {
+    assert.ok(p.name && p.desc && p.keyUrl.startsWith('https://'), p.id);
+    assert.ok(P.isAllowedUrl(p.baseUrl), p.id + ' ' + p.baseUrl);
+  }
+  assert.equal(P.providerById('groq').baseUrl, 'https://api.groq.com/openai/v1');
+  assert.equal(P.providerById('openrouter').baseUrl, 'https://openrouter.ai/api/v1');
+  assert.equal(P.providerById('deepseek').baseUrl, 'https://api.deepseek.com');
+  assert.match(P.providerById('deepseek').warn, /مدفوع/);
+  assert.match(P.providerById('github').warn, /2026/);
+  assert.equal(P.providerById('mistral').baseUrl, 'https://api.mistral.ai/v1');
+  assert.equal(P.providerById('cerebras').baseUrl, 'https://api.cerebras.ai/v1');
+  assert.equal(P.providerById('nvidia').baseUrl, 'https://integrate.api.nvidia.com/v1');
+  assert.equal(P.providerById('qwen').baseUrl,
+    'https://dashscope-intl.aliyuncs.com/compatible-mode/v1');
+  assert.equal(P.chatUrl(P.providerById('groq')),
+    'https://api.groq.com/openai/v1/chat/completions');
+  assert.equal(P.chatUrl(P.providerById('claude')), 'https://api.anthropic.com/v1/messages');
+  assert.equal(P.providerModelsUrl(P.providerById('qwen')),
+    'https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models');
+  assert.equal(P.isAllowedUrl('http://api.groq.com/openai/v1/models'), false);
+  assert.equal(P.isAllowedUrl('https://api.groq.com.evil.example/models'), false);
+  assert.equal(P.isAllowedUrl('https://169.254.169.254/latest/meta-data'), false);
+});
+
+test('0.1.7 dynamic model lists: openrouter free-only, claude/github shapes', () => {
+  assert.deepEqual(P.modelsFromResponse(P.providerById('openrouter'),
+    { data: [{ id: 'x/y:free' }, { id: 'x/paid' }, { id: 'openrouter/free' }, { id: 'x/y:free' }] }),
+    ['openrouter/free', 'x/y:free']);
+  assert.deepEqual(P.modelsFromResponse(P.providerById('claude'),
+    { data: [{ id: 'claude-sonnet-4-5' }] }), ['claude-sonnet-4-5']);
+  assert.deepEqual(P.modelsFromResponse(P.providerById('github'),
+    [{ name: 'openai/gpt-4o-mini' }]), ['openai/gpt-4o-mini']);
+  assert.deepEqual(P.modelsFromResponse(P.providerById('groq'), {}), []);
+});
+
+test('0.1.7 auto-switch order: next with key only, wraps, kinds filter', () => {
+  const has = id => ['claude', 'qwen', 'gemini'].includes(id);
+  assert.deepEqual(P.autoSwitchOrder('groq', has, ['claude', 'openai']), ['qwen', 'claude']);
+  assert.deepEqual(P.autoSwitchOrder('qwen', has, ['claude', 'openai']), ['claude']);
+  assert.deepEqual(P.autoSwitchOrder('claude', () => false, ['claude', 'openai']), []);
+  assert.equal(P.isQuotaFailure(429, ''), true);
+  assert.equal(P.isQuotaFailure(400, 'insufficient balance'), true);
+  assert.equal(P.isQuotaFailure(500, 'oops'), false);
+});
+
+test('0.1.7 UI/native regressions: picker, toggle off, accordions, icon, whitelist', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const root = path.join(__dirname, '..');
+  const read = f => fs.readFileSync(path.join(root, f), 'utf8');
+  const html = read('android/app/src/main/assets/index.html');
+  const app = read('android/app/src/main/assets/app.js');
+  const java = read('android/app/src/main/java/com/aymankhalil/nonilive/MainActivity.java');
+  const manifest = read('android/app/src/main/AndroidManifest.xml');
+  const gradle = read('android/app/build.gradle');
+  assert.match(html, /id="modelPickerBtn"/);
+  assert.match(html, /id="pickerList"/);
+  assert.match(html, /id="autoSwitch"/);
+  assert.doesNotMatch(html, /id="autoSwitch"[^>]*checked/);
+  assert.match(html, /id="providerSettings"/);
+  assert.match(app, /settings\.autoSwitch = false/);
+  assert.match(app, /pickerItem/);
+  assert.match(app, /'✓'/);
+  assert.match(app, /details/);
+  assert.match(app, /providerBox/);
+  assert.match(app, /testProvider/);
+  assert.match(app, /tryTextChain/);
+  assert.match(app, /بدّلت تلقائياً/);
+  assert.match(app, /speakDevice\(reply\)/);
+  // every provider key saved separately through the Keystore bridge
+  assert.match(app, /bridge\.saveKey\(prov\.id, v\)/);
+  assert.match(java, /ALLOWED_HOSTS/);
+  for (const host of P.ALLOWED_HOSTS) assert.ok(java.includes('"' + host + '"'), host);
+  assert.match(java, /setInstanceFollowRedirects\(false\)/);
+  assert.match(java, /validKeyName/);
+  assert.match(manifest, /android:icon="@mipmap\/ic_launcher"/);
+  assert.match(manifest, /android:roundIcon="@mipmap\/ic_launcher_round"/);
+  for (const f of ['mipmap-anydpi-v26/ic_launcher.xml',
+                   'mipmap-anydpi-v26/ic_launcher_round.xml',
+                   'drawable/ic_launcher_foreground.xml',
+                   'values/ic_launcher_background.xml'])
+    assert.ok(fs.existsSync(path.join(root, 'android/app/src/main/res', f)), f);
+  assert.match(gradle, /versionCode 17/);
+  assert.match(gradle, /versionName "0\.1\.7"/);
 });

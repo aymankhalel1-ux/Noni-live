@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Noni Live launcher foreground: blue orb with white «ن», matching desktop icon.
+     Vector (not PNG) so it pushes as text and scales cleanly. Safe zone: orb r=34 in 108 canvas. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:pathData="M54,20 a34,34 0 1,0 0.1,0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="38" android:startY="30"
+                android:endX="72" android:endY="80"
+                android:type="linear">
+                <item android:offset="0" android:color="#7DD3FC" />
+                <item android:offset="0.55" android:color="#2563EB" />
+                <item android:offset="1" android:color="#1E3A8A" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- highlight -->
+    <path
+        android:pathData="M42,32 a13,9 0 1,0 0.1,0 Z"
+        android:fillColor="#66FFFFFF" />
+    <!-- letter noon bowl -->
+    <path
+        android:pathData="M39,47 C41,64 67,64 69,47"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="7"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <!-- noon dot -->
+    <path
+        android:pathData="M54,34 a4.5,4.5 0 1,0 0.1,0 Z"
+        android:fillColor="#FFFFFF" />
+</vector>
