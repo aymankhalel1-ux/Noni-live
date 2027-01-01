@@ -34,44 +34,64 @@ jobs:
           java-version: "17"
 
       - name: Install SDK packages (preinstalled SDK)
+        shell: bash
         run: |
-          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          echo "SDK root: $SDK_ROOT"
-          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -x "$SDKMANAGER" ]; then
-            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f | head -1)"
-          fi
-          echo "sdkmanager: $SDKMANAGER"
-          yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+          set -euo pipefail
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
 
-      - name: Build debug APK
-        working-directory: android
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Validate version and write local.properties
+        shell: bash
         env:
-          VERSION_NAME: ${{ inputs.version }}
+          VERSION: ${{ inputs.version }}
         run: |
-          chmod +x gradlew
-          VERSION_CODE=$(echo "$VERSION_NAME" | awk -F. '{printf "%d%02d%02d", $1, $2, $3}')
-          echo "Building versionName=$VERSION_NAME versionCode=$VERSION_CODE"
-          ./gradlew assembleDebug -PversionName="$VERSION_NAME" -PversionCode="$VERSION_CODE" --stacktrace
+          set -euo pipefail
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Invalid version: $VERSION" >&2
+            exit 1
+          fi
+          printf 'sdk.dir=%s\n' "$ANDROID_SDK_ROOT" > android/local.properties
 
-      - name: Rename APK
+      - name: Build debug APK with Gradle
+        working-directory: android
+        shell: bash
+        env:
+          NONI_VERSION_NAME: ${{ inputs.version }}
+        run: gradle assembleDebug --stacktrace
+
+      - name: Prepare release asset
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
+          set -euo pipefail
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK"
           mkdir -p dist
-          cp android/app/build/outputs/apk/debug/app-debug.apk "dist/Noni-Live-${{ inputs.version }}.apk"
-          ls -lh dist
+          cp "$APK" "dist/Noni-Live-${VERSION}.apk"
+          ls -lh "dist/Noni-Live-${VERSION}.apk"
 
-      - name: Upload APK artifact
+      - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: Noni-Live-${{ inputs.version }}
           path: dist/Noni-Live-${{ inputs.version }}.apk
+          if-no-files-found: error
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ inputs.version }}
-          name: Noni Live v${{ inputs.version }}
-          files: dist/Noni-Live-${{ inputs.version }}.apk
-          fail_on_unmatched_files: true
+          name: Noni Live ${{ inputs.version }}
+          draft: false
+          prerelease: false
           generate_release_notes: true
+          files: dist/Noni-Live-${{ inputs.version }}.apk
