@@ -8,8 +8,11 @@
   const MODELS = [
     'gemini-2.5-flash-native-audio-latest',
     'gemini-3.1-flash-live-preview',
+    'gemini-2.5-flash-native-audio-preview-12-2025',
+    'gemini-2.5-flash-preview-native-audio-dialog',
     'gemini-2.0-flash-live-001'
   ];
+  const CLAUDE_MODELS = ['claude-sonnet-4-5', 'claude-haiku-4-5', 'claude-opus-4-5'];
   const VOICES = ['Aoede', 'Kore', 'Leda', 'Zephyr', 'Puck', 'Charon', 'Fenrir', 'Orus'];
 
   function systemInstruction(language) {
@@ -104,6 +107,58 @@
     return Math.min(1, Math.sqrt(sum / float32.length) * 4);
   }
 
-  return { MODELS, VOICES, systemInstruction, buildSetup, buildAudioChunk, buildTextTurn,
-           floatToPcm16, pcm16ToFloat, downsample, bytesToBase64, base64ToBytes, levelOf };
+  /* سلسلة بدائل الميك: exact ثم ideal ثم الافتراضي، من غير قيد sampleRate */
+  function micAttempts(micId) {
+    const list = [
+      { audio: { echoCancellation: true, noiseSuppression: true,
+                 ...(micId ? { deviceId: { exact: micId } } : {}) } },
+      { audio: micId ? { deviceId: { ideal: micId } } : true },
+      { audio: true }
+    ];
+    const seen = new Set();
+    return list.filter((c) => { const k = JSON.stringify(c); if (seen.has(k)) return false; seen.add(k); return true; });
+  }
+
+  function micErrorAr(err) {
+    const name = (err && err.name) || '';
+    const msg = (err && err.message) || String(err || '');
+    const map = {
+      NotAllowedError: 'الوصول للميكروفون مرفوض — اسمح للبرنامج من إعدادات الخصوصية في ويندوز',
+      NotFoundError: 'مش لاقية ميكروفون — اتأكد إنه موصل ومختار صح',
+      NotReadableError: 'الميكروفون مشغول أو مقفول من برنامج تاني — اقفل أي برنامج بيستخدمه وجرب تاني',
+      OverconstrainedError: 'الميكروفون المختار مش متاح دلوقتي — اختار الافتراضي من الإعدادات',
+      AbortError: 'فتح الميكروفون اتلغى — جرب تاني',
+      SecurityError: 'الوصول للميكروفون محظور أمنياً'
+    };
+    return (map[name] || 'مش قادرة أوصل للميكروفون') + (name || msg ? ' (' + [name, msg].filter(Boolean).join(': ') + ')' : '');
+  }
+
+  function buildClaudeRequest({ model, language, messages }) {
+    return { model, max_tokens: 1024, system: systemInstruction(language),
+             messages: (messages || []).map((m) => ({ role: m.role, content: String(m.content) })) };
+  }
+  function buildOpenAIRequest({ model, language, messages }) {
+    return { model, messages: [{ role: 'system', content: systemInstruction(language) },
+             ...(messages || []).map((m) => ({ role: m.role, content: String(m.content) }))] };
+  }
+  function extractClaudeText(data) {
+    return ((data && data.content) || []).filter((b) => b.type === 'text').map((b) => b.text).join('').trim();
+  }
+  function extractOpenAIText(data) {
+    const c = data && data.choices && data.choices[0];
+    return ((c && c.message && c.message.content) || '').trim();
+  }
+  /* موديلات Live من قائمة الموديلات المتاحة للمفتاح */
+  function liveModelsFrom(models) {
+    return (models || []).filter((m) => {
+      const name = (m.name || '').replace('models/', '');
+      const methods = m.supportedGenerationMethods || [];
+      return /live|native-audio/.test(name) || methods.includes('bidiGenerateContent');
+    }).map((m) => (m.name || '').replace('models/', ''));
+  }
+
+  return { MODELS, CLAUDE_MODELS, VOICES, systemInstruction, buildSetup, buildAudioChunk, buildTextTurn,
+           floatToPcm16, pcm16ToFloat, downsample, bytesToBase64, base64ToBytes, levelOf,
+           micAttempts, micErrorAr, buildClaudeRequest, buildOpenAIRequest,
+           extractClaudeText, extractOpenAIText, liveModelsFrom };
 });

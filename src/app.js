@@ -3,17 +3,32 @@ const P = window.LiveProtocol;
 const $ = (id) => document.getElementById(id);
 const els = {
   status: $('status'), level: $('level'), talk: $('talkBtn'), chat: $('chat'),
-  input: $('textInput'), settings: $('settings'), apiKey: $('apiKey'),
-  keyStatus: $('keyStatus'), testResult: $('testResult'), model: $('model'),
-  voice: $('voice'), language: $('language'), mic: $('mic'), micResult: $('micResult')
+  input: $('textInput'), settings: $('settings'), provider: $('provider'),
+  apiKey: $('apiKey'), keyStatus: $('keyStatus'), testResult: $('testResult'),
+  model: $('model'), manualModel: $('manualModel'),
+  claudeKey: $('claudeKey'), claudeKeyStatus: $('claudeKeyStatus'),
+  claudeTestResult: $('claudeTestResult'), claudeModel: $('claudeModel'),
+  claudeManualModel: $('claudeManualModel'),
+  openaiKey: $('openaiKey'), openaiKeyStatus: $('openaiKeyStatus'),
+  openaiTestResult: $('openaiTestResult'), openaiModel: $('openaiModel'),
+  openaiManualModel: $('openaiManualModel'), openaiBaseUrl: $('openaiBaseUrl'),
+  voice: $('voice'), voicePreviewResult: $('voicePreviewResult'), ttsVoice: $('ttsVoice'),
+  language: $('language'), mic: $('mic'), micResult: $('micResult')
 };
 
-let cfg = { model: P.MODELS[0], voice: 'Aoede', language: 'ar', micId: '' };
+let cfg = {
+  provider: 'gemini', model: P.MODELS[0], manualModel: '',
+  claudeModel: P.CLAUDE_MODELS[0], claudeManualModel: '',
+  openaiModel: '', openaiManualModel: '', openaiBaseUrl: 'https://api.openai.com/v1',
+  voice: 'Aoede', ttsVoice: '', language: 'ar', micId: ''
+};
+let hasKeys = { gemini: false, claude: false, openai: false };
 let ws = null, wsReady = false, talking = false;
-let micStream = null, audioCtx = null, captureNode = null, playCtx = null;
+let micStream = null, audioCtx = null, captureNode = null, captureGain = null, playCtx = null;
 let playHead = 0, playSources = [];
-let modelTryIndex = 0, pendingText = null;
+let candidates = [], modelTryIndex = 0, pendingText = null;
 let curUserBubble = null, curNoniBubble = null;
+let history = []; /* تاريخ Claude/OpenAI المكتوب */
 
 function setStatus(t) { els.status.textContent = t; }
 function bubble(kind, text) {
@@ -32,20 +47,51 @@ function appendBubble(kind, delta) {
   els.chat.scrollTop = els.chat.scrollHeight;
 }
 function endTurn() { curUserBubble = null; curNoniBubble = null; }
+function fillSelect(sel, values, current) {
+  const keep = current || sel.value;
+  sel.innerHTML = '';
+  [...new Set((values || []).filter(Boolean))].forEach((v) => sel.add(new Option(v, v)));
+  if (keep && ![...sel.options].some((o) => o.value === keep)) sel.add(new Option(keep, keep));
+  if (keep) sel.value = keep;
+}
+function keyStatusText(provider) {
+  const names = { gemini: 'Gemini', claude: 'Claude', openai: 'OpenAI/الخدمة المتوافقة' };
+  return hasKeys[provider]
+    ? 'مفتاح ' + names[provider] + ' محفوظ مشفر على جهازك ✅'
+    : 'لسه مفيش مفتاح ' + names[provider] + ' محفوظ';
+}
+function refreshKeyStatuses(secure) {
+  els.keyStatus.textContent = keyStatusText('gemini');
+  els.claudeKeyStatus.textContent = keyStatusText('claude');
+  els.openaiKeyStatus.textContent = keyStatusText('openai');
+  if (secure === false) els.keyStatus.textContent += ' (تنبيه: التخزين الآمن غير متاح على الجهاز ده)';
+}
 
 /* ---------- الإعدادات ---------- */
 async function loadSettings() {
-  P.MODELS.forEach((m) => els.model.add(new Option(m, m)));
+  fillSelect(els.model, P.MODELS, cfg.model);
+  fillSelect(els.claudeModel, P.CLAUDE_MODELS, cfg.claudeModel);
+  fillSelect(els.openaiModel, [], cfg.openaiModel);
   P.VOICES.forEach((v) => els.voice.add(new Option(v, v)));
   const s = await window.noni.getSettings();
   cfg = { ...cfg, ...s };
-  els.model.value = cfg.model; els.voice.value = cfg.voice; els.language.value = cfg.language;
-  els.keyStatus.textContent = s.hasKey
-    ? 'المفتاح محفوظ مشفر على جهازك ✅'
-    : 'لسه مفيش مفتاح — حط مفتاح Gemini المجاني عشان الدردشة تشتغل';
-  if (!s.secureStorage) els.keyStatus.textContent += ' (تنبيه: التخزين الآمن غير متاح على الجهاز ده)';
+  hasKeys = s.hasKeys || { gemini: !!s.hasKey, claude: false, openai: false };
+  els.provider.value = cfg.provider || 'gemini';
+  fillSelect(els.model, P.MODELS, cfg.model);
+  fillSelect(els.claudeModel, P.CLAUDE_MODELS, cfg.claudeModel);
+  fillSelect(els.openaiModel, cfg.openaiModel ? [cfg.openaiModel] : [], cfg.openaiModel);
+  els.manualModel.value = cfg.manualModel || '';
+  els.claudeManualModel.value = cfg.claudeManualModel || '';
+  els.openaiManualModel.value = cfg.openaiManualModel || '';
+  els.openaiBaseUrl.value = cfg.openaiBaseUrl || 'https://api.openai.com/v1';
+  els.voice.value = cfg.voice; els.language.value = cfg.language;
+  refreshKeyStatuses(s.secureStorage);
+  listTtsVoices();
   await listMics();
-  if (!s.hasKey) { els.settings.hidden = false; setStatus('حط مفتاح Gemini مرة واحدة من الإعدادات'); }
+  if (!hasKeys.gemini && !hasKeys.claude && !hasKeys.openai) {
+    els.settings.hidden = false;
+    setStatus('حط مفتاح مرة واحدة من الإعدادات');
+  }
 }
 async function listMics() {
   try {
@@ -54,30 +100,69 @@ async function listMics() {
     els.mic.add(new Option('الميكروفون الافتراضي', ''));
     devs.filter((d) => d.kind === 'audioinput').forEach((d, i) =>
       els.mic.add(new Option(d.label || ('ميكروفون ' + (i + 1)), d.deviceId)));
-    if (cfg.micId) els.mic.value = cfg.micId;
+    if (cfg.micId && [...els.mic.options].some((o) => o.value === cfg.micId)) els.mic.value = cfg.micId;
+    else if (cfg.micId) { cfg.micId = ''; els.mic.value = ''; } /* جهاز قديم مش موجود: نرجع للافتراضي */
   } catch {}
+}
+function collectSettings() {
+  return {
+    provider: els.provider.value,
+    model: els.model.value, manualModel: els.manualModel.value.trim(),
+    claudeModel: els.claudeModel.value, claudeManualModel: els.claudeManualModel.value.trim(),
+    openaiModel: els.openaiModel.value, openaiManualModel: els.openaiManualModel.value.trim(),
+    openaiBaseUrl: els.openaiBaseUrl.value.trim() || 'https://api.openai.com/v1',
+    voice: els.voice.value, ttsVoice: els.ttsVoice.value,
+    language: els.language.value, micId: els.mic.value
+  };
+}
+async function saveFromForm() {
+  cfg = { ...cfg, ...collectSettings() };
+  const apiKeys = {};
+  if (els.apiKey.value.trim()) apiKeys.gemini = els.apiKey.value.trim();
+  if (els.claudeKey.value.trim()) apiKeys.claude = els.claudeKey.value.trim();
+  if (els.openaiKey.value.trim()) apiKeys.openai = els.openaiKey.value.trim();
+  const res = await window.noni.saveSettings({ ...cfg, apiKeys });
+  els.apiKey.value = ''; els.claudeKey.value = ''; els.openaiKey.value = '';
+  if (res.hasKeys) hasKeys = res.hasKeys;
+  refreshKeyStatuses();
+  return res;
+}
+
+/* ---------- الميك: سلسلة بدائل واحدة للاختبار والدردشة ---------- */
+async function getMicStream(micId) {
+  let lastErr = null;
+  for (const constraints of P.micAttempts(micId)) {
+    try { return await navigator.mediaDevices.getUserMedia(constraints); }
+    catch (err) { lastErr = err; }
+  }
+  throw lastErr || new Error('getUserMedia failed');
 }
 
 /* ---------- الاتصال بـ Gemini Live ---------- */
+function geminiCandidates() {
+  const first = (cfg.manualModel || '').trim() || cfg.model;
+  return [...new Set([first, ...P.MODELS])].filter(Boolean);
+}
 async function connect() {
-  const key = await window.noni.getKey();
+  const key = await window.noni.getKey('gemini');
   if (!key) { els.settings.hidden = false; setStatus('محتاجة مفتاح Gemini الأول'); return false; }
   if (ws && wsReady) return true;
-  modelTryIndex = Math.max(0, P.MODELS.indexOf(cfg.model));
+  candidates = geminiCandidates();
+  modelTryIndex = 0;
   return connectWithModel(key);
 }
 function connectWithModel(key) {
   return new Promise((resolve) => {
-    const model = P.MODELS[modelTryIndex] || cfg.model;
+    const model = candidates[modelTryIndex];
     setStatus('بوصل بـ ' + model + '…');
     ws = new WebSocket('wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(key));
     ws.binaryType = 'arraybuffer';
     let settled = false;
     const fail = () => {
       if (settled) return; settled = true; wsReady = false;
-      if (modelTryIndex + 1 < P.MODELS.length) {
+      if (modelTryIndex + 1 < candidates.length) {
         modelTryIndex++;
-        bubble('sys', 'الموديل ' + model + ' مش متاح، بجرب ' + P.MODELS[modelTryIndex]);
+        bubble('sys', 'الموديل ' + model + ' مش متاح، بجرب ' + candidates[modelTryIndex]);
         connectWithModel(key).then(resolve);
       } else {
         setStatus('الاتصال فشل — اتأكد من المفتاح والإنترنت، أو جرب بعد شوية');
@@ -119,43 +204,117 @@ function sendTextNow(text) {
   ws.send(JSON.stringify(P.buildTextTurn(text)));
 }
 
+/* ---------- دردشة Claude / OpenAI المكتوبة + نطق الجهاز ---------- */
+function listTtsVoices() {
+  if (!('speechSynthesis' in window)) return;
+  const voices = speechSynthesis.getVoices();
+  const keep = cfg.ttsVoice || els.ttsVoice.value;
+  els.ttsVoice.innerHTML = '';
+  els.ttsVoice.add(new Option('صوت الجهاز الافتراضي', ''));
+  voices.forEach((v) => els.ttsVoice.add(new Option(v.name + ' (' + v.lang + ')', v.voiceURI)));
+  if (keep && [...els.ttsVoice.options].some((o) => o.value === keep)) els.ttsVoice.value = keep;
+}
+if ('speechSynthesis' in window) speechSynthesis.onvoiceschanged = listTtsVoices;
+function speakDevice(text) {
+  if (!('speechSynthesis' in window) || !text) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = cfg.language === 'en' ? 'en-US' : 'ar-EG';
+  const voices = speechSynthesis.getVoices();
+  const chosen = voices.find((v) => v.voiceURI === (els.ttsVoice.value || cfg.ttsVoice))
+    || voices.find((v) => v.lang && v.lang.toLowerCase().startsWith(cfg.language === 'en' ? 'en' : 'ar'));
+  if (chosen) u.voice = chosen;
+  u.onstart = () => document.body.classList.add('speaking');
+  u.onend = u.onerror = () => document.body.classList.remove('speaking');
+  speechSynthesis.speak(u);
+}
+async function sendTypedToProvider(text) {
+  const provider = cfg.provider;
+  const model = provider === 'claude'
+    ? (cfg.claudeManualModel || cfg.claudeModel)
+    : (cfg.openaiManualModel || cfg.openaiModel);
+  bubble('me', text);
+  if (!model) {
+    bubble('sys', 'اختار موديل أو اكتب اسمه في الإعدادات الأول، واختبر الاتصال عشان القائمة تتعبى.');
+    els.settings.hidden = false;
+    return;
+  }
+  history.push({ role: 'user', content: text });
+  history = history.slice(-12);
+  setStatus('بفكر…');
+  const r = await window.noni.sendChat({
+    provider, model, baseUrl: cfg.openaiBaseUrl, language: cfg.language, messages: history
+  });
+  if (!r.ok) {
+    history.pop();
+    setStatus('الرد فشل');
+    bubble('sys', r.error === 'no-key'
+      ? 'مفيش مفتاح محفوظ للمزود ده — حطه في الإعدادات'
+      : 'فشل الرد: ' + r.error);
+    return;
+  }
+  history.push({ role: 'assistant', content: r.text });
+  bubble('noni', r.text);
+  setStatus('جاهزة — اكتب تاني');
+  speakDevice(r.text);
+}
+
 /* ---------- الصوت: التقاط 16kHz وتشغيل 24kHz ---------- */
 async function startMic() {
-  const constraints = { audio: { echoCancellation: true, noiseSuppression: true,
-    ...(cfg.micId ? { deviceId: { exact: cfg.micId } } : {}) } };
-  micStream = await navigator.mediaDevices.getUserMedia(constraints);
-  audioCtx = new AudioContext();
-  const src = audioCtx.createMediaStreamSource(micStream);
-  const workletCode = `class Cap extends AudioWorkletProcessor{process(i){const c=i[0][0];if(c)this.port.postMessage(c.slice(0));return true}}registerProcessor('cap',Cap)`;
-  await audioCtx.audioWorklet.addModule(URL.createObjectURL(new Blob([workletCode], { type: 'text/javascript' })));
-  captureNode = new AudioWorkletNode(audioCtx, 'cap');
-  let buf = [];
-  captureNode.port.onmessage = (e) => {
-    const samples = e.data;
-    els.level.style.width = Math.round(P.levelOf(samples) * 100) + '%';
-    buf.push(samples);
-    const total = buf.reduce((a, b) => a + b.length, 0);
-    if (total >= audioCtx.sampleRate / 10) { /* قطع 100ms */
-      const merged = new Float32Array(total);
-      let off = 0; for (const b of buf) { merged.set(b, off); off += b.length; }
-      buf = [];
-      if (talking && ws && wsReady) {
-        const pcm = P.floatToPcm16(P.downsample(merged, audioCtx.sampleRate, 16000));
-        ws.send(JSON.stringify(P.buildAudioChunk(P.bytesToBase64(new Uint8Array(pcm.buffer)))));
+  micStream = await getMicStream(cfg.micId);
+  try {
+    audioCtx = new AudioContext();
+    await audioCtx.resume();
+    const src = audioCtx.createMediaStreamSource(micStream);
+    let buf = [];
+    const process = (samples) => {
+      els.level.style.width = Math.round(P.levelOf(samples) * 100) + '%';
+      buf.push(samples.slice ? samples.slice(0) : samples);
+      const total = buf.reduce((a, b) => a + b.length, 0);
+      if (total >= audioCtx.sampleRate / 10) { /* قطع 100ms */
+        const merged = new Float32Array(total);
+        let off = 0; for (const b of buf) { merged.set(b, off); off += b.length; }
+        buf = [];
+        if (talking && ws && wsReady) {
+          const pcm = P.floatToPcm16(P.downsample(merged, audioCtx.sampleRate, 16000));
+          ws.send(JSON.stringify(P.buildAudioChunk(P.bytesToBase64(new Uint8Array(pcm.buffer)))));
+        }
       }
+    };
+    try {
+      const workletCode = `class Cap extends AudioWorkletProcessor{process(i){const c=i[0][0];if(c)this.port.postMessage(c.slice(0));return true}}registerProcessor('cap',Cap)`;
+      const url = URL.createObjectURL(new Blob([workletCode], { type: 'text/javascript' }));
+      await audioCtx.audioWorklet.addModule(url);
+      URL.revokeObjectURL(url);
+      captureNode = new AudioWorkletNode(audioCtx, 'cap');
+      captureNode.port.onmessage = (e) => process(e.data);
+      src.connect(captureNode);
+    } catch {
+      /* بديل لو الـ Worklet اتمنع: التقاط مباشر من غير Blob */
+      captureNode = audioCtx.createScriptProcessor(4096, 1, 1);
+      captureGain = audioCtx.createGain();
+      captureGain.gain.value = 0;
+      captureNode.onaudioprocess = (e) => process(e.inputBuffer.getChannelData(0));
+      src.connect(captureNode);
+      captureNode.connect(captureGain);
+      captureGain.connect(audioCtx.destination);
     }
-  };
-  src.connect(captureNode);
+  } catch (err) {
+    stopMic();
+    throw err;
+  }
 }
 function stopMic() {
-  if (captureNode) captureNode.disconnect();
+  if (captureNode) { try { captureNode.disconnect(); } catch {} captureNode.onaudioprocess = null; }
+  if (captureGain) { try { captureGain.disconnect(); } catch {} }
   if (micStream) micStream.getTracks().forEach((t) => t.stop());
-  if (audioCtx) audioCtx.close();
-  captureNode = micStream = audioCtx = null;
+  if (audioCtx) audioCtx.close().catch(() => {});
+  captureNode = captureGain = micStream = audioCtx = null;
   els.level.style.width = '0';
 }
 function playPcm24k(b64) {
   if (!playCtx) playCtx = new AudioContext({ sampleRate: 24000 });
+  if (playCtx.state === 'suspended') playCtx.resume();
   const bytes = P.base64ToBytes(b64);
   const int16 = new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2));
   const float = P.pcm16ToFloat(int16);
@@ -178,14 +337,26 @@ function stopPlayback() {
   playSources.forEach((s) => { try { s.stop(); } catch {} });
   playSources = []; playHead = 0;
   document.body.classList.remove('speaking');
+  if ('speechSynthesis' in window) speechSynthesis.cancel();
 }
 
 /* ---------- التحكم ---------- */
 async function startTalking() {
-  if (!(await connect())) return;
+  if (cfg.provider !== 'gemini') {
+    setStatus('الصوت الفوري على Gemini Live بس — اكتب هنا أو بدّل المزود من الإعدادات');
+    bubble('sys', 'المزود الحالي للدردشة المكتوبة والرد بصوت الجهاز. للدردشة الصوتية الفورية اختار Gemini Live من الإعدادات.');
+    return;
+  }
+  talking = true; /* قبل فتح الميك عشان أول قطع صوت ما تضيعش */
   try { await startMic(); }
-  catch { setStatus('مش قادرة أوصل للميكروفون — اختبره من الإعدادات'); return; }
-  talking = true;
+  catch (err) {
+    talking = false;
+    const why = P.micErrorAr(err);
+    setStatus(why);
+    bubble('sys', why);
+    return;
+  }
+  if (!(await connect())) { stopTalking(false); return; }
   els.talk.textContent = 'وقف الكلام';
   els.talk.classList.add('on');
   document.body.classList.add('listening');
@@ -208,67 +379,142 @@ $('inputRow').onsubmit = async (e) => {
   const text = els.input.value.trim();
   if (!text) return;
   els.input.value = '';
+  if (cfg.provider !== 'gemini') { sendTypedToProvider(text); return; }
   if (ws && wsReady) sendTextNow(text);
   else { pendingText = text; if (!(await connect())) pendingText = null; }
 };
 
+/* ---------- معاينة الصوت قبل الحفظ ---------- */
+async function previewGeminiVoice() {
+  const voice = els.voice.value;
+  const sample = cfg.language === 'en' || els.language.value === 'en'
+    ? 'Hello, I am Noni. This is my voice.'
+    : 'أهلاً بيك، أنا نوني. ده صوتي.';
+  els.voicePreviewResult.textContent = 'بجهز المعاينة…';
+  const key = await window.noni.getKey('gemini');
+  if (!key) {
+    els.voicePreviewResult.textContent = 'مفيش مفتاح Gemini محفوظ، دي معاينة تقريبية بصوت الجهاز مش صوت ' + voice + ' الحقيقي.';
+    speakDevice(sample);
+    return;
+  }
+  if (talking) stopTalking(false);
+  const model = (els.manualModel.value.trim() || els.model.value || P.MODELS[0]);
+  const pws = new WebSocket('wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(key));
+  pws.binaryType = 'arraybuffer';
+  let done = false;
+  const finish = (msg) => {
+    if (done) return; done = true;
+    els.voicePreviewResult.textContent = msg;
+    try { pws.close(); } catch {}
+  };
+  const timer = setTimeout(() => finish('المعاينة خدت وقت طويل — اتأكد من المفتاح والموديل وجرب تاني.'), 20000);
+  pws.onopen = () => pws.send(JSON.stringify(P.buildSetup({ model, voice, language: els.language.value })));
+  pws.onerror = () => { clearTimeout(timer); finish('فشلت معاينة الصوت — الموديل أو المفتاح مش متاحين دلوقتي.'); };
+  pws.onmessage = (ev) => {
+    let msg;
+    try { msg = JSON.parse(typeof ev.data === 'string' ? ev.data : new TextDecoder().decode(ev.data)); }
+    catch { return; }
+    if (msg.setupComplete) {
+      pws.send(JSON.stringify(P.buildTextTurn('قول بالظبط من غير أي كلام زيادة: ' + sample)));
+      return;
+    }
+    const sc = msg.serverContent;
+    if (!sc) return;
+    const parts = (sc.modelTurn && sc.modelTurn.parts) || [];
+    for (const part of parts) if (part.inlineData && part.inlineData.data) playPcm24k(part.inlineData.data);
+    if (sc.turnComplete) { clearTimeout(timer); finish('دي معاينة صوت ' + voice + ' الحقيقي من Gemini Live ✅'); }
+  };
+}
+
 /* ---------- أزرار الإعدادات ---------- */
-$('settingsBtn').onclick = () => { els.settings.hidden = false; listMics(); };
+$('settingsBtn').onclick = () => { els.settings.hidden = false; listMics(); listTtsVoices(); };
 $('closeSettingsBtn').onclick = () => { els.settings.hidden = true; };
+document.querySelectorAll('.linkBtn').forEach((b) => {
+  b.onclick = () => window.noni.openLink(b.dataset.url);
+});
+$('voicePreviewBtn').onclick = previewGeminiVoice;
+$('ttsPreviewBtn').onclick = () => {
+  cfg = { ...cfg, ...collectSettings() };
+  speakDevice(els.language.value === 'en' ? 'Hello, I am Noni. This is the device voice.' : 'أهلاً بيك، أنا نوني. ده صوت الجهاز.');
+};
 $('saveBtn').onclick = async () => {
-  cfg = { ...cfg, model: els.model.value, voice: els.voice.value, language: els.language.value, micId: els.mic.value };
-  const res = await window.noni.saveSettings({ ...cfg, apiKey: els.apiKey.value.trim() || undefined });
-  els.apiKey.value = '';
+  const res = await saveFromForm();
   if (!res.ok) { els.keyStatus.textContent = 'التخزين الآمن غير متاح، المفتاح ما اتحفظش'; return; }
-  els.keyStatus.textContent = res.hasKey ? 'المفتاح محفوظ مشفر على جهازك ✅' : 'لسه مفيش مفتاح';
   if (ws) { ws.close(); ws = null; wsReady = false; }
   els.settings.hidden = true;
-  setStatus('اتحفظت الإعدادات — دوس ابدأ الكلام أو اكتب');
+  setStatus(cfg.provider === 'gemini'
+    ? 'اتحفظت الإعدادات — دوس ابدأ الكلام أو اكتب'
+    : 'اتحفظت الإعدادات — اكتب تحت والرد هيظهر ويتقال بصوت الجهاز');
 };
-$('clearKeyBtn').onclick = async () => {
-  await window.noni.clearKey();
-  els.keyStatus.textContent = 'المفتاح اتمسح';
-};
-$('testBtn').onclick = async () => {
-  els.testResult.textContent = 'بختبر…';
-  if (els.apiKey.value.trim()) {
-    await window.noni.saveSettings({ apiKey: els.apiKey.value.trim() });
-    els.apiKey.value = '';
+async function clearProviderKey(provider) {
+  const r = await window.noni.clearKey(provider);
+  if (r.hasKeys) hasKeys = r.hasKeys;
+  refreshKeyStatuses();
+}
+$('clearKeyBtn').onclick = () => clearProviderKey('gemini');
+$('claudeClearKeyBtn').onclick = () => clearProviderKey('claude');
+$('openaiClearKeyBtn').onclick = () => clearProviderKey('openai');
+
+async function testProvider(provider, resultEl) {
+  resultEl.textContent = 'بختبر…';
+  await saveFromForm();
+  const r = await window.noni.testProvider({ provider, baseUrl: els.openaiBaseUrl.value.trim() });
+  if (!r.ok) {
+    resultEl.textContent = 'فشل الاختبار: ' + (r.error === 'no-key' ? 'مفيش مفتاح محفوظ' : r.error);
+    return;
   }
-  const r = await window.noni.testProvider();
-  els.testResult.textContent = r.ok
-    ? 'الاتصال شغال ✅ موديلات Live المتاحة لمفتاحك: ' + (r.liveModels.join('، ') || 'مش ظاهرة')
-    : 'فشل الاختبار: ' + (r.error === 'no-key' ? 'مفيش مفتاح محفوظ' : r.error);
-};
+  if (provider === 'gemini') {
+    const live = r.liveModels || [];
+    if (live.length) fillSelect(els.model, [...live, ...P.MODELS], els.model.value);
+    resultEl.textContent = 'الاتصال شغال ✅ موديلات Live المتاحة لمفتاحك اتحطت في القائمة: '
+      + (live.join('، ') || 'مش ظاهرة — اكتب اسم الموديل يدوياً');
+  } else if (provider === 'claude') {
+    if (r.models && r.models.length) fillSelect(els.claudeModel, r.models, els.claudeModel.value);
+    resultEl.textContent = 'الاتصال شغال ✅ موديلات Claude المتاحة لمفتاحك: ' + ((r.models || []).join('، ') || 'مش ظاهرة');
+  } else {
+    if (r.models && r.models.length) fillSelect(els.openaiModel, r.models, els.openaiModel.value);
+    resultEl.textContent = 'الاتصال شغال ✅ الموديلات المتاحة: ' + ((r.models || []).slice(0, 30).join('، ') || 'مش ظاهرة');
+  }
+  cfg = { ...cfg, ...collectSettings() };
+}
+$('testBtn').onclick = () => testProvider('gemini', els.testResult);
+$('claudeTestBtn').onclick = () => testProvider('claude', els.claudeTestResult);
+$('openaiTestBtn').onclick = () => testProvider('openai', els.openaiTestResult);
+
 $('micTestBtn').onclick = async () => {
   els.micResult.textContent = 'اتكلم دلوقتي…';
+  let stream = null, ctx = null;
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: cfg.micId || els.mic.value ? { deviceId: { exact: els.mic.value || cfg.micId } } : true
-    });
-    const ctx = new AudioContext();
+    stream = await getMicStream(els.mic.value);
+    ctx = new AudioContext();
+    await ctx.resume();
     const src = ctx.createMediaStreamSource(stream);
     const analyser = ctx.createAnalyser(); analyser.fftSize = 2048;
     src.connect(analyser);
     const data = new Float32Array(analyser.fftSize);
     let peak = 0;
     const t0 = Date.now();
-    const tick = () => {
-      analyser.getFloatTimeDomainData(data);
-      peak = Math.max(peak, P.levelOf(data));
-      els.level.style.width = Math.round(P.levelOf(data) * 100) + '%';
-      if (Date.now() - t0 < 3000) requestAnimationFrame(tick);
-      else {
-        stream.getTracks().forEach((t) => t.stop()); ctx.close();
-        els.level.style.width = '0';
-        els.micResult.textContent = peak < 0.02 ? '🔴 الميك صامت — اتأكد إنه مش مكتوم ومسموح له'
-          : peak < 0.15 ? '🟡 الصوت ضعيف — قرّب من الميك أو علّي مستواه من ويندوز'
-          : '🟢 الميك شغال والصوت واضح';
-        listMics();
-      }
-    };
-    tick();
-  } catch { els.micResult.textContent = '🔴 مش قادرة أوصل للميكروفون'; }
+    await new Promise((resolve) => {
+      const tick = () => {
+        analyser.getFloatTimeDomainData(data);
+        peak = Math.max(peak, P.levelOf(data));
+        els.level.style.width = Math.round(P.levelOf(data) * 100) + '%';
+        if (Date.now() - t0 < 3000) requestAnimationFrame(tick);
+        else resolve();
+      };
+      tick();
+    });
+    els.micResult.textContent = peak < 0.02 ? '🔴 الميك صامت — اتأكد إنه مش مكتوم ومسموح له'
+      : peak < 0.15 ? '🟡 الصوت ضعيف — قرّب من الميك أو علّي مستواه من ويندوز'
+      : '🟢 الميك شغال والصوت واضح';
+  } catch (err) {
+    els.micResult.textContent = '🔴 ' + P.micErrorAr(err);
+  } finally {
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    if (ctx) ctx.close().catch(() => {});
+    els.level.style.width = '0';
+    listMics();
+  }
 };
 
 bubble('sys', 'أهلاً بيك في نوني لايف 💛 دردشة صوتية فورية، من غير تنفيذ أوامر.');

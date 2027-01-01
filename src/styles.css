@@ -38,3 +38,5 @@ body.speaking #orb { animation:pulse .55s ease-in-out infinite; }
 #settings .row { display:flex; gap:8px; align-items:center; margin:12px 0; flex-wrap:wrap; }
 #settings button { background:#1c2658; color:#e8ecff; border:1px solid #33408a; border-radius:999px; padding:9px 18px; cursor:pointer; }
 .hint { color:#8fa3ff; font-size:13px; margin-top:6px; line-height:1.6; }
+#settings h3 { margin:22px 0 2px; color:#e8ecff; border-top:1px solid #26306b; padding-top:14px; }
+#settings .linkBtn { color:#8fa3ff; border-color:#33408a; text-decoration:underline; }

@@ -49,3 +49,43 @@ test('level: silence vs speech', () => {
   assert.strictEqual(P.levelOf(new Float32Array(100)), 0);
   assert.ok(P.levelOf(new Float32Array(100).fill(0.3)) > 0.5);
 });
+
+test('mic attempts: exact then ideal then default, no sampleRate constraint', () => {
+  const a = P.micAttempts('mic-123');
+  assert.strictEqual(a.length, 3);
+  assert.deepStrictEqual(a[0].audio.deviceId, { exact: 'mic-123' });
+  assert.deepStrictEqual(a[1].audio.deviceId, { ideal: 'mic-123' });
+  assert.strictEqual(a[2].audio, true);
+  assert.ok(!JSON.stringify(a).includes('sampleRate'));
+  assert.strictEqual(P.micAttempts('').length, 2);
+});
+
+test('mic error arabic with real reason', () => {
+  const e = new Error('denied'); e.name = 'NotAllowedError';
+  assert.match(P.micErrorAr(e), /الخصوصية/);
+  assert.match(P.micErrorAr(e), /NotAllowedError/);
+  const busy = new Error('busy'); busy.name = 'NotReadableError';
+  assert.match(P.micErrorAr(busy), /مشغول/);
+});
+
+test('claude and openai request builders + text extraction', () => {
+  const msgs = [{ role: 'user', content: 'ازيك' }];
+  const c = P.buildClaudeRequest({ model: 'claude-sonnet-4-5', language: 'ar', messages: msgs });
+  assert.strictEqual(c.model, 'claude-sonnet-4-5');
+  assert.match(c.system, /نوني/);
+  assert.deepStrictEqual(c.messages, msgs);
+  const o = P.buildOpenAIRequest({ model: 'm1', language: 'en', messages: msgs });
+  assert.strictEqual(o.messages[0].role, 'system');
+  assert.strictEqual(o.messages[1].content, 'ازيك');
+  assert.strictEqual(P.extractClaudeText({ content: [{ type: 'text', text: 'أهلاً' }] }), 'أهلاً');
+  assert.strictEqual(P.extractOpenAIText({ choices: [{ message: { content: 'hi' } }] }), 'hi');
+});
+
+test('live models from dynamic list incl bidi method', () => {
+  const live = P.liveModelsFrom([
+    { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
+    { name: 'models/gemini-x-live-preview', supportedGenerationMethods: [] },
+    { name: 'models/gemini-y', supportedGenerationMethods: ['bidiGenerateContent'] }
+  ]);
+  assert.deepStrictEqual(live, ['gemini-x-live-preview', 'gemini-y']);
+});
