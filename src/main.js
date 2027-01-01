@@ -2,9 +2,53 @@
 const { app, BrowserWindow, ipcMain, safeStorage, Tray, Menu, nativeImage, session, shell } = require('electron');
 const fs = require('fs');
 const path = require('path');
+const { ICON_PNG_BASE64, TRAY_PNG_BASE64 } = require('./icon-data');
 
 let win = null;
 let tray = null;
+let trayReady = false;
+let quitting = false;
+
+/* نسخة واحدة بس: فتح البرنامج تاني يظهر النافذة الموجودة */
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) app.quit();
+app.on('second-instance', () => {
+  if (win && !win.isDestroyed()) { if (win.isMinimized()) win.restore(); win.show(); win.focus(); }
+});
+
+function showWindow() {
+  if (!win || win.isDestroyed()) createWindow();
+  if (win.isMinimized()) win.restore();
+  win.show(); win.focus();
+}
+/* خروج حقيقي: نضّف الميك والاتصال في الواجهة الأول، وبعدين اقفل */
+function requestQuit() {
+  if (quitting) return;
+  quitting = true; app.isQuitting = true;
+  saveWindowState();
+  if (win && !win.isDestroyed()) {
+    try { win.webContents.send('app:cleanup'); } catch {}
+    setTimeout(() => app.quit(), 350);
+  } else app.quit();
+}
+function createTray() {
+  try {
+    let icon = nativeImage.createFromDataURL('data:image/png;base64,' + TRAY_PNG_BASE64);
+    if (icon.isEmpty()) return false;
+    icon = icon.resize({ width: 32, height: 32 });
+    tray = new Tray(icon);
+    tray.setToolTip('نوني لايف — Noni Live');
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: 'افتح نوني لايف', click: showWindow },
+      { type: 'separator' },
+      { label: 'خروج', click: requestQuit }
+    ]));
+    tray.on('click', showWindow);
+    tray.on('double-click', showWindow);
+    trayReady = true;
+    return true;
+  } catch (err) { console.log('[noni] tray unavailable:', err && err.message); tray = null; trayReady = false; return false; }
+}
 
 const PROVIDERS = ['gemini', 'claude', 'openai'];
 const settingsPath = () => path.join(app.getPath('userData'), 'settings.json');
@@ -67,6 +111,7 @@ function createWindow() {
     ...(Number.isFinite(saved.x) && Number.isFinite(saved.y) ? { x: saved.x, y: saved.y } : {}),
     minWidth: 400, minHeight: 520,
     title: 'Noni Live', backgroundColor: '#0b1020', autoHideMenuBar: true,
+    icon: nativeImage.createFromDataURL('data:image/png;base64,' + ICON_PNG_BASE64),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true, nodeIntegration: false
@@ -77,28 +122,34 @@ function createWindow() {
   const queueSave = () => { clearTimeout(saveTimer); saveTimer = setTimeout(saveWindowState, 400); };
   win.on('resize', queueSave);
   win.on('move', queueSave);
-  win.on('close', (e) => { saveWindowState(); if (!app.isQuitting) { e.preventDefault(); win.hide(); } });
+  /* القفل يصغّر جنب الساعة بس لو الأيقونة موجودة فعلاً، غير كده يخرج خالص */
+  win.on('close', (e) => {
+    saveWindowState();
+    if (!quitting && trayReady) { e.preventDefault(); win.hide(); }
+    else { quitting = true; app.isQuitting = true; }
+  });
 }
 
 app.whenReady().then(() => {
+  if (!gotLock) return;
   session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => {
     cb(permission === 'media');
   });
   session.defaultSession.setPermissionCheckHandler((_wc, permission) => permission === 'media');
   createWindow();
-  try {
-    tray = new Tray(nativeImage.createEmpty());
-    tray.setToolTip('Noni Live');
-    tray.setContextMenu(Menu.buildFromTemplate([
-      { label: 'افتح نوني لايف', click: () => { win.show(); win.focus(); } },
-      { label: 'خروج', click: () => { app.isQuitting = true; app.quit(); } }
-    ]));
-    tray.on('click', () => { win.show(); win.focus(); });
-  } catch { /* الأيقونة اختيارية */ }
+  createTray();
 });
 
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
-app.on('activate', () => { if (win) win.show(); else createWindow(); });
+app.on('activate', showWindow);
+app.on('before-quit', () => {
+  quitting = true; app.isQuitting = true;
+  saveWindowState();
+  if (win && !win.isDestroyed()) { try { win.webContents.send('app:cleanup'); } catch {} }
+  if (tray) { try { tray.destroy(); } catch {} tray = null; trayReady = false; }
+});
+
+ipcMain.handle('app:quit', () => { requestQuit(); return { ok: true }; });
 
 ipcMain.handle('settings:get', () => {
   const s = readSettings();

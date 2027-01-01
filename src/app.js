@@ -373,6 +373,23 @@ function stopTalking(announce = true) {
   if (announce) setStatus('وقفت — اكتب أو دوس ابدأ الكلام');
 }
 els.talk.onclick = () => (talking ? stopTalking() : startTalking());
+
+/* تنضيف كامل قبل الخروج: ميك، تشغيل، اتصال، صوت الجهاز */
+function cleanupAll() {
+  talking = false;
+  stopMic(); stopPlayback();
+  if (ws) { try { ws.close(); } catch {} ws = null; wsReady = false; }
+  if (playCtx) { playCtx.close().catch(() => {}); playCtx = null; }
+  if ('speechSynthesis' in window) speechSynthesis.cancel();
+}
+async function exitApp() {
+  cleanupAll();
+  setStatus('بقفل البرنامج…');
+  try { await window.noni.quit(); } catch {}
+}
+$('exitBtn').onclick = exitApp;
+$('exitSettingsBtn').onclick = exitApp;
+if (window.noni.onCleanup) window.noni.onCleanup(cleanupAll);
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && talking) stopTalking(); });
 
 $('inputRow').onsubmit = async (e) => {

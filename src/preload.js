@@ -7,5 +7,7 @@ contextBridge.exposeInMainWorld('noni', {
   clearKey: (provider) => ipcRenderer.invoke('key:clear', provider),
   testProvider: (opts) => ipcRenderer.invoke('provider:test', opts),
   sendChat: (opts) => ipcRenderer.invoke('chat:send', opts),
-  openLink: (url) => ipcRenderer.invoke('link:open', url)
+  openLink: (url) => ipcRenderer.invoke('link:open', url),
+  quit: () => ipcRenderer.invoke('app:quit'),
+  onCleanup: (cb) => ipcRenderer.on('app:cleanup', () => cb())
 });
