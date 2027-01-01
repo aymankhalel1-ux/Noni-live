@@ -268,6 +268,7 @@ async function startMic() {
     const src = audioCtx.createMediaStreamSource(micStream);
     let buf = [];
     const process = (samples) => {
+      if (!audioCtx) return; /* رسائل متأخرة بعد الإيقاف */
       els.level.style.width = Math.round(P.levelOf(samples) * 100) + '%';
       buf.push(samples.slice ? samples.slice(0) : samples);
       const total = buf.reduce((a, b) => a + b.length, 0);
