@@ -8,7 +8,7 @@
 </head>
 <body>
 <header>
-  <div class="title">نوني لايف <span>Noni Live</span></div>
+  <div class="title">نوني لايف <span>Noni Live 0.1.7</span></div>
   <div class="header-btns">
     <button id="settingsBtn" class="icon-btn" title="الإعدادات">⚙</button>
     <button id="exitBtn" class="icon-btn exit" title="خروج من البرنامج">خروج</button>
@@ -20,6 +20,18 @@
   <div id="status">جاهزة — دوس ابدأ الكلام أو اكتب تحت</div>
   <div id="levelWrap"><div id="level"></div></div>
   <button id="talkBtn">ابدأ الكلام</button>
+  <label id="autoRow" title="لو المزود فشل أو خلص حده، يجرب اللي بعده اللي عنده مفتاح">
+    <input id="autoSwitch" type="checkbox">
+    <span>تبديل تلقائي عند الفشل أو انتهاء الحد</span>
+  </label>
+  <div id="pickerWrap">
+    <button id="modelBtn" type="button" aria-haspopup="listbox" aria-expanded="false">
+      <span id="modelBtnName">Gemini Live</span>
+      <span id="modelBtnModel" dir="ltr"></span>
+      <span class="chev">▾</span>
+    </button>
+    <div id="modelMenu" role="listbox" hidden></div>
+  </div>
 </section>
 
 <section id="chat" aria-label="المحادثة"></section>
@@ -31,81 +43,15 @@
 
 <section id="settings" hidden>
   <h2>الإعدادات</h2>
+  <p class="hint">اختار الموديل من القائمة في الشاشة الرئيسية — التبديل يدوي، وكل مزود له مفتاحه وحدّه لوحده.
+  الصوت الفوري على Gemini Live بس، وباقي المزودين للدردشة المكتوبة والرد بصوت الجهاز.</p>
+  <label class="autoSettings">
+    <input id="autoSwitchSettings" type="checkbox">
+    تبديل تلقائي عند الفشل أو انتهاء الحد (مقفول افتراضياً — شغّله بس لو عاوزه)
+  </label>
+  <div id="providerSettings"></div>
 
-  <label>مزود الدردشة
-    <select id="provider">
-      <option value="gemini">Gemini Live — صوت فوري + كتابة</option>
-      <option value="claude">Claude — كتابة والرد يتقال بصوت الجهاز</option>
-      <option value="openai">OpenAI أو خدمة متوافقة — كتابة والرد يتقال بصوت الجهاز</option>
-    </select>
-  </label>
-  <p class="hint">الدردشة الصوتية الفورية على Gemini Live بس. Claude والخدمات المتوافقة للدردشة المكتوبة، عشان تستفيد من حد كل خدمة لوحده.</p>
-
-  <h3>Gemini</h3>
-  <label>مفتاح Gemini API
-    <input id="apiKey" type="password" placeholder="الصق المفتاح مرة واحدة — بيتحفظ مشفر" autocomplete="off">
-  </label>
-  <div class="row">
-    <button type="button" class="linkBtn" data-url="https://aistudio.google.com/apikey">هات مفتاح Gemini من هنا ↗</button>
-  </div>
-  <div id="keyStatus" class="hint"></div>
-  <div class="row">
-    <button id="testBtn" type="button">اختبر اتصال Gemini</button>
-    <button id="clearKeyBtn" type="button">امسح مفتاح Gemini</button>
-  </div>
-  <div id="testResult" class="hint"></div>
-  <label>موديل Gemini Live
-    <select id="model"></select>
-  </label>
-  <label>أو اكتب اسم موديل بنفسك (اختياري، بيتلغي لو فاضي)
-    <input id="manualModel" type="text" placeholder="مثال: gemini-3.8-flash" autocomplete="off" dir="ltr">
-  </label>
-  <p class="hint">اختبر الاتصال عشان القائمة تتعبى بالموديلات المتاحة لمفتاحك فعلاً. الموديل اليدوي بيتجرب الأول، ولو مش موديل Live أو مش متاح البرنامج بيكمل على اللي بعده لوحده.</p>
-
-  <h3>Claude</h3>
-  <label>مفتاح Claude API
-    <input id="claudeKey" type="password" placeholder="الصق مفتاح Claude — بيتحفظ مشفر لوحده" autocomplete="off">
-  </label>
-  <div class="row">
-    <button type="button" class="linkBtn" data-url="https://console.anthropic.com/settings/keys">هات مفتاح Claude من هنا ↗</button>
-  </div>
-  <div id="claudeKeyStatus" class="hint"></div>
-  <div class="row">
-    <button id="claudeTestBtn" type="button">اختبر اتصال Claude</button>
-    <button id="claudeClearKeyBtn" type="button">امسح مفتاح Claude</button>
-  </div>
-  <div id="claudeTestResult" class="hint"></div>
-  <label>موديل Claude
-    <select id="claudeModel"></select>
-  </label>
-  <label>أو اكتب اسم موديل Claude بنفسك (اختياري)
-    <input id="claudeManualModel" type="text" placeholder="مثال: claude-sonnet-5-5" autocomplete="off" dir="ltr">
-  </label>
-
-  <h3>OpenAI أو خدمة متوافقة</h3>
-  <label>المفتاح
-    <input id="openaiKey" type="password" placeholder="الصق المفتاح — بيتحفظ مشفر لوحده" autocomplete="off">
-  </label>
-  <div class="row">
-    <button type="button" class="linkBtn" data-url="https://platform.openai.com/api-keys">هات مفتاح OpenAI من هنا ↗</button>
-  </div>
-  <div id="openaiKeyStatus" class="hint"></div>
-  <label>رابط الخدمة
-    <input id="openaiBaseUrl" type="text" value="https://api.openai.com/v1" autocomplete="off" dir="ltr">
-  </label>
-  <div class="row">
-    <button id="openaiTestBtn" type="button">اختبر الاتصال</button>
-    <button id="openaiClearKeyBtn" type="button">امسح المفتاح</button>
-  </div>
-  <div id="openaiTestResult" class="hint"></div>
-  <label>الموديل
-    <select id="openaiModel"></select>
-  </label>
-  <label>أو اكتب اسم الموديل بنفسك (اختياري)
-    <input id="openaiManualModel" type="text" placeholder="اكتب اسم الموديل زي ما الخدمة بتسميه" autocomplete="off" dir="ltr">
-  </label>
-
-  <h3>الصوت واللغة والميك</h3>
+<h3>الصوت واللغة والميك</h3>
   <label>صوت Gemini Live
     <select id="voice"></select>
   </label>
@@ -113,7 +59,7 @@
     <button id="voicePreviewBtn" type="button">اسمع الصوت قبل الحفظ</button>
     <span id="voicePreviewResult" class="hint"></span>
   </div>
-  <label>صوت الجهاز لردود Claude وOpenAI
+  <label>صوت الجهاز لردود المزودين المكتوبين
     <select id="ttsVoice"></select>
   </label>
   <div class="row">

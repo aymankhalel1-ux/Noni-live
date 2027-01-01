@@ -15,6 +15,75 @@
   const CLAUDE_MODELS = ['claude-sonnet-4-5', 'claude-haiku-4-5', 'claude-opus-4-5'];
   const VOICES = ['Aoede', 'Kore', 'Leda', 'Zephyr', 'Puck', 'Charon', 'Fenrir', 'Orus'];
 
+  /* سجل المزودين: مصدر واحد للواجهة والعملية الرئيسية والاختبارات.
+     kind: live = صوت فوري، anthropic = واجهة Claude، openai = متوافق مع OpenAI.
+     التبديل يدوي افتراضياً؛ التبديل التلقائي اختيار يقفله المستخدم بنفسه. */
+  const PROVIDERS = [
+    { id: 'gemini', name: 'Gemini Live', kind: 'live', baseUrl: 'https://generativelanguage.googleapis.com',
+      keyUrl: 'https://aistudio.google.com/apikey', defaultModels: MODELS,
+      desc: 'صوت فوري + كتابة — المحادثة الصوتية الحية' },
+    { id: 'claude', name: 'Claude', kind: 'anthropic', baseUrl: 'https://api.anthropic.com/v1',
+      keyUrl: 'https://console.anthropic.com/settings/keys', defaultModels: CLAUDE_MODELS,
+      desc: 'كتابة قوية في الفهم والتحليل، والرد بصوت الجهاز' },
+    { id: 'openai', name: 'OpenAI', kind: 'openai', baseUrl: 'https://api.openai.com/v1',
+      keyUrl: 'https://platform.openai.com/api-keys', defaultModels: [],
+      desc: 'موديلات OpenAI للكتابة، والرد بصوت الجهاز' },
+    { id: 'groq', name: 'Groq', kind: 'openai', baseUrl: 'https://api.groq.com/openai/v1',
+      keyUrl: 'https://console.groq.com/keys',
+      defaultModels: ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3.8-27b'],
+      desc: 'سرعة عالية وحد مجاني — GPT-OSS وQwen' },
+    { id: 'openrouter', name: 'OpenRouter', kind: 'openai', baseUrl: 'https://openrouter.ai/api/v1',
+      keyUrl: 'https://openrouter.ai/settings/keys', defaultModels: ['openrouter/free'],
+      desc: 'موديلات كتير من مكان واحد، منها المجاني ‎:free' },
+    { id: 'deepseek', name: 'DeepSeek', kind: 'openai', baseUrl: 'https://api.deepseek.com',
+      keyUrl: 'https://platform.deepseek.com/api_keys',
+      defaultModels: ['deepseek-chat', 'deepseek-reasoner'],
+      desc: 'قوي في التفكير والبرمجة',
+      warn: 'تنبيه: الـAPI مدفوع غالباً بعد الرصيد التجريبي، مش مجاني دائماً.' },
+    { id: 'mistral', name: 'Mistral', kind: 'openai', baseUrl: 'https://api.mistral.ai/v1',
+      keyUrl: 'https://console.mistral.ai/api-keys',
+      defaultModels: ['mistral-small-latest', 'mistral-medium-latest', 'mistral-large-latest'],
+      desc: 'موديلات أوروبية سريعة للكتابة' },
+    { id: 'cerebras', name: 'Cerebras', kind: 'openai', baseUrl: 'https://api.cerebras.ai/v1',
+      keyUrl: 'https://cloud.cerebras.ai', defaultModels: [],
+      desc: 'سرعة رد عالية جداً — Llama وQwen وGPT-OSS' },
+    { id: 'nvidia', name: 'NVIDIA', kind: 'openai', baseUrl: 'https://integrate.api.nvidia.com/v1',
+      keyUrl: 'https://build.nvidia.com', defaultModels: ['meta/llama-3.3-70b-instruct'],
+      desc: 'موديلات Llama وQwen وMistral بحد مجاني' },
+    { id: 'github', name: 'GitHub Models', kind: 'openai', baseUrl: 'https://models.github.ai/inference',
+      modelsPath: '/catalog/models', modelsBaseUrl: 'https://models.github.ai',
+      keyUrl: 'https://github.com/settings/tokens', defaultModels: [],
+      desc: 'موديلات عبر حساب GitHub بمفتاح شخصي',
+      warn: 'تنبيه: تقارير حديثة بتقول الخدمة اتقفلت في يوليو 2026 — اختبر الاتصال عشان تعرف الحقيقة.' },
+    { id: 'qwen', name: 'Qwen', kind: 'openai', baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
+      keyUrl: 'https://modelstudio.console.alibabacloud.com',
+      defaultModels: ['qwen-plus', 'qwen-turbo', 'qwen-max'],
+      desc: 'موديلات Qwen من Alibaba — المفتاح مرتبط بمنطقة سنغافورة' }
+  ];
+  function providerById(id) { return PROVIDERS.find((p) => p.id === id) || null; }
+
+  /* ترتيب محاولات التبديل التلقائي: المختار الأول، وبعده باقي المزودين
+     اللي عندهم مفتاح وموديل (من غير Gemini الصوتي) بترتيب القائمة. */
+  function autoSwitchOrder(currentId, hasKeys, modelOf) {
+    const ids = PROVIDERS.map((p) => p.id);
+    const start = Math.max(0, ids.indexOf(currentId));
+    const rotated = [...ids.slice(start), ...ids.slice(0, start)];
+    return rotated.filter((id) => id !== 'gemini' && hasKeys && hasKeys[id] && modelOf(id));
+  }
+
+  /* قائمة الموديلات من رد أي مزود: {data:[{id}]} أو مصفوفة مباشرة (GitHub) */
+  function modelsFromResponse(data) {
+    const list = Array.isArray(data) ? data : ((data && data.data) || []);
+    return [...new Set(list.map((m) => (typeof m === 'string' ? m : m && m.id)).filter(Boolean))];
+  }
+  /* OpenRouter: المجاني الأول، ولو فيه :free نعرض المجاني بس عشان القائمة ما تغرقش */
+  function preferFreeModels(providerId, models) {
+    const list = [...new Set(models || [])];
+    if (providerId !== 'openrouter') return list;
+    const free = list.filter((m) => m === 'openrouter/free' || m.endsWith(':free'));
+    return free.length ? free : list;
+  }
+
   function systemInstruction(language) {
     return language === 'en'
       ? 'You are Noni, a warm friendly voice assistant. Speak English, keep replies short and natural. You only chat; you cannot control the computer or execute commands, so say that plainly if asked.'
@@ -157,7 +226,9 @@
     }).map((m) => (m.name || '').replace('models/', ''));
   }
 
-  return { MODELS, CLAUDE_MODELS, VOICES, systemInstruction, buildSetup, buildAudioChunk, buildTextTurn,
+  return { MODELS, CLAUDE_MODELS, VOICES, PROVIDERS, providerById, autoSwitchOrder,
+           modelsFromResponse, preferFreeModels,
+           systemInstruction, buildSetup, buildAudioChunk, buildTextTurn,
            floatToPcm16, pcm16ToFloat, downsample, bytesToBase64, base64ToBytes, levelOf,
            micAttempts, micErrorAr, buildClaudeRequest, buildOpenAIRequest,
            extractClaudeText, extractOpenAIText, liveModelsFrom };

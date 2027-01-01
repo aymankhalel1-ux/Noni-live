@@ -3,6 +3,7 @@ const { app, BrowserWindow, ipcMain, safeStorage, Tray, Menu, nativeImage, sessi
 const fs = require('fs');
 const path = require('path');
 const { ICON_PNG_BASE64, TRAY_PNG_BASE64 } = require('./icon-data');
+const { PROVIDERS: PROVIDER_DEFS, providerById, modelsFromResponse, preferFreeModels } = require('./live-protocol');
 
 let win = null;
 let tray = null;
@@ -50,7 +51,7 @@ function createTray() {
   } catch (err) { console.log('[noni] tray unavailable:', err && err.message); tray = null; trayReady = false; return false; }
 }
 
-const PROVIDERS = ['gemini', 'claude', 'openai'];
+const PROVIDERS = PROVIDER_DEFS.map((p) => p.id);
 const settingsPath = () => path.join(app.getPath('userData'), 'settings.json');
 /* مفتاح Gemini القديم يفضل مكانه عشان التحديث ما يضيّعش المفتاح المحفوظ */
 const keyPath = (provider) => path.join(app.getPath('userData'),
@@ -78,9 +79,7 @@ function hasKeys() {
 function cleanBaseUrl(u) {
   const base = String(u || 'https://api.openai.com/v1').trim().replace(/\/+$/, '');
   const url = new URL(base);
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname))) {
-    throw new Error('رابط الخدمة لازم يكون https');
-  }
+  if (url.protocol !== 'https:') throw new Error('رابط الخدمة لازم يكون https');
   return base;
 }
 
@@ -182,7 +181,7 @@ ipcMain.handle('key:clear', (_e, provider) => {
   return { ok: true, hasKeys: hasKeys() };
 });
 
-const ALLOWED_LINKS = ['aistudio.google.com', 'console.anthropic.com', 'platform.openai.com'];
+const ALLOWED_LINKS = [...new Set(PROVIDER_DEFS.map((p) => new URL(p.keyUrl).hostname))];
 ipcMain.handle('link:open', async (_e, url) => {
   try {
     const u = new URL(String(url));
@@ -192,15 +191,27 @@ ipcMain.handle('link:open', async (_e, url) => {
   } catch { return { ok: false }; }
 });
 
+/* عنوان المزود من السجل الثابت — الواجهة ما تقدرش تبعتنا لعنوان غريب.
+   الاستثناء الوحيد OpenAI: رابط خدمة متوافقة يكتبه المستخدم، https بس. */
+function providerBase(def, opts) {
+  if (def.id === 'openai' && opts && opts.baseUrl) return cleanBaseUrl(opts.baseUrl);
+  return def.baseUrl;
+}
+function errText(data, status) {
+  const m = data && data.error && (data.error.message || data.error);
+  return 'http-' + status + (m ? ': ' + String(m).slice(0, 300) : '');
+}
+
 /* اختبار اتصال حقيقي لكل مزود: قائمة الموديلات بمفتاح المستخدم */
 ipcMain.handle('provider:test', async (_e, opts) => {
-  const provider = (opts && opts.provider) || 'gemini';
-  const key = readKey(provider);
+  const def = providerById(opts && opts.provider);
+  if (!def) return { ok: false, error: 'unknown-provider' };
+  const key = readKey(def.id);
   if (!key) return { ok: false, error: 'no-key' };
   try {
-    if (provider === 'gemini') {
-      const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', {
-        headers: { 'x-goog-api-key': key }
+    if (def.kind === 'live') {
+      const res = await fetch(def.baseUrl + '/v1beta/models?pageSize=200', {
+        headers: { 'x-goog-api-key': key }, signal: AbortSignal.timeout(30000)
       });
       if (!res.ok) return { ok: false, error: 'http-' + res.status };
       const data = await res.json();
@@ -209,56 +220,66 @@ ipcMain.handle('provider:test', async (_e, opts) => {
         const name = (m.name || '').replace('models/', '');
         return /live|native-audio/.test(name) || (m.supportedGenerationMethods || []).includes('bidiGenerateContent');
       }).map((m) => (m.name || '').replace('models/', ''));
-      const all = models.map((m) => (m.name || '').replace('models/', ''));
-      return { ok: true, liveModels: live, models: all };
+      return { ok: true, liveModels: live, models: models.map((m) => (m.name || '').replace('models/', '')) };
     }
-    if (provider === 'claude') {
-      const res = await fetch('https://api.anthropic.com/v1/models?limit=100', {
-        headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' }
+    if (def.kind === 'anthropic') {
+      const res = await fetch(def.baseUrl + '/models?limit=100', {
+        headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' },
+        signal: AbortSignal.timeout(30000)
       });
       if (!res.ok) return { ok: false, error: 'http-' + res.status };
-      const data = await res.json();
-      return { ok: true, models: (data.data || []).map((m) => m.id) };
+      return { ok: true, models: modelsFromResponse(await res.json()) };
     }
-    const base = cleanBaseUrl(opts && opts.baseUrl);
-    const res = await fetch(base + '/models', { headers: { Authorization: 'Bearer ' + key } });
+    const base = def.modelsBaseUrl || providerBase(def, opts);
+    const res = await fetch(base + (def.modelsPath || '/models'), {
+      headers: { Authorization: 'Bearer ' + key }, signal: AbortSignal.timeout(30000)
+    });
     if (!res.ok) return { ok: false, error: 'http-' + res.status };
-    const data = await res.json();
-    return { ok: true, models: (data.data || []).map((m) => m.id) };
+    const models = preferFreeModels(def.id, modelsFromResponse(await res.json()));
+    return { ok: true, models: models.slice(0, 300) };
   } catch (err) {
     return { ok: false, error: String((err && err.message) || err) };
   }
 });
 
-/* دردشة مكتوبة مع Claude أو خدمة متوافقة مع OpenAI — الرد نص ويتقال بصوت الجهاز */
+/* دردشة مكتوبة عبر العملية الرئيسية (من غير CORS): Claude بواجهته،
+   والباقي متوافق مع OpenAI. الرد نص ويتقال بصوت الجهاز في الواجهة. */
 ipcMain.handle('chat:send', async (_e, opts) => {
-  const { provider, model, baseUrl, language, messages } = opts || {};
-  const key = readKey(provider);
+  const def = providerById(opts && opts.provider);
+  if (!def || def.kind === 'live') return { ok: false, error: 'unknown-provider' };
+  const key = readKey(def.id);
   if (!key) return { ok: false, error: 'no-key' };
+  const model = String((opts && opts.model) || '').trim().slice(0, 200);
   if (!model) return { ok: false, error: 'no-model' };
-  const system = language === 'en'
+  const messages = ((opts && opts.messages) || [])
+    .filter((m) => m && (m.role === 'user' || m.role === 'assistant'))
+    .slice(-12)
+    .map((m) => ({ role: m.role, content: String(m.content || '').slice(0, 8000) }));
+  if (!messages.length) return { ok: false, error: 'no-message' };
+  const system = (opts && opts.language) === 'en'
     ? 'You are Noni, a warm friendly assistant. Speak English, keep replies short and natural. You only chat; you cannot control the computer or execute commands.'
     : 'انت نوني، مساعدة ودودة. اتكلمي بالعربي المصري البسيط، وخلي ردودك قصيرة وطبيعية. انت للدردشة بس، ما تقدريش تتحكمي في الكمبيوتر ولا تنفذي أوامر.';
   try {
-    if (provider === 'claude') {
-      const res = await fetch('https://api.anthropic.com/v1/messages', {
+    if (def.kind === 'anthropic') {
+      const res = await fetch(def.baseUrl + '/messages', {
         method: 'POST',
         headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
-        body: JSON.stringify({ model, max_tokens: 1024, system, messages })
+        body: JSON.stringify({ model, max_tokens: 1024, system, messages }),
+        signal: AbortSignal.timeout(90000)
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) return { ok: false, error: 'http-' + res.status + ((data.error && data.error.message) ? ': ' + data.error.message : '') };
+      if (!res.ok) return { ok: false, error: errText(data, res.status), status: res.status };
       const text = (data.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('').trim();
       return text ? { ok: true, text } : { ok: false, error: 'empty-reply' };
     }
-    const base = cleanBaseUrl(baseUrl);
-    const res = await fetch(base + '/chat/completions', {
+    const res = await fetch(providerBase(def, opts) + '/chat/completions', {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + key, 'content-type': 'application/json' },
-      body: JSON.stringify({ model, messages: [{ role: 'system', content: system }, ...(messages || [])] })
+      body: JSON.stringify({ model, messages: [{ role: 'system', content: system }, ...messages] }),
+      signal: AbortSignal.timeout(90000)
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) return { ok: false, error: 'http-' + res.status + ((data.error && data.error.message) ? ': ' + data.error.message : '') };
+    if (!res.ok) return { ok: false, error: errText(data, res.status), status: res.status };
     const text = ((data.choices && data.choices[0] && data.choices[0].message.content) || '').trim();
     return text ? { ok: true, text } : { ok: false, error: 'empty-reply' };
   } catch (err) {

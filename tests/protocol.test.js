@@ -89,3 +89,49 @@ test('live models from dynamic list incl bidi method', () => {
   ]);
   assert.deepStrictEqual(live, ['gemini-x-live-preview', 'gemini-y']);
 });
+
+test('provider registry: 11 providers, https bases and key links, warnings', () => {
+  assert.strictEqual(P.PROVIDERS.length, 11);
+  assert.deepStrictEqual(P.PROVIDERS.map((p) => p.id),
+    ['gemini', 'claude', 'openai', 'groq', 'openrouter', 'deepseek',
+     'mistral', 'cerebras', 'nvidia', 'github', 'qwen']);
+  for (const p of P.PROVIDERS) {
+    assert.ok(p.baseUrl.startsWith('https://'), p.id + ' base https');
+    assert.ok(p.keyUrl.startsWith('https://'), p.id + ' key url https');
+    assert.ok(p.name && p.desc, p.id + ' name+arabic desc');
+  }
+  assert.strictEqual(P.providerById('groq').baseUrl, 'https://api.groq.com/openai/v1');
+  assert.deepStrictEqual(P.providerById('groq').defaultModels,
+    ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3.8-27b']);
+  assert.strictEqual(P.providerById('openrouter').baseUrl, 'https://openrouter.ai/api/v1');
+  assert.strictEqual(P.providerById('deepseek').baseUrl, 'https://api.deepseek.com');
+  assert.match(P.providerById('deepseek').warn, /مدفوع/);
+  assert.strictEqual(P.providerById('mistral').baseUrl, 'https://api.mistral.ai/v1');
+  assert.strictEqual(P.providerById('cerebras').baseUrl, 'https://api.cerebras.ai/v1');
+  assert.strictEqual(P.providerById('nvidia').baseUrl, 'https://integrate.api.nvidia.com/v1');
+  assert.match(P.providerById('github').warn, /2026/);
+  assert.strictEqual(P.providerById('qwen').baseUrl,
+    'https://dashscope-intl.aliyuncs.com/compatible-mode/v1');
+  assert.strictEqual(P.providerById('gemini').kind, 'live');
+  assert.strictEqual(P.providerById('claude').kind, 'anthropic');
+  assert.strictEqual(P.providerById('nope'), null);
+});
+
+test('auto-switch order: current first, then keyed providers, never gemini', () => {
+  const hasKeys = { gemini: true, groq: true, qwen: true, claude: true };
+  const modelOf = (id) => (id === 'claude' ? '' : 'm-' + id);
+  assert.deepStrictEqual(P.autoSwitchOrder('groq', hasKeys, modelOf), ['groq', 'qwen']);
+  assert.deepStrictEqual(P.autoSwitchOrder('gemini', hasKeys, modelOf), ['groq', 'qwen']);
+  assert.deepStrictEqual(P.autoSwitchOrder('openai', {}, modelOf), []);
+});
+
+test('models from response shapes + openrouter free filter', () => {
+  assert.deepStrictEqual(P.modelsFromResponse({ data: [{ id: 'a' }, { id: 'b' }, { id: 'a' }] }), ['a', 'b']);
+  assert.deepStrictEqual(P.modelsFromResponse([{ id: 'x' }, 'y', {}]), ['x', 'y']);
+  assert.deepStrictEqual(P.modelsFromResponse(null), []);
+  assert.deepStrictEqual(
+    P.preferFreeModels('openrouter', ['openai/gpt-x', 'qwen/qwen3:free', 'openrouter/free']),
+    ['qwen/qwen3:free', 'openrouter/free']);
+  assert.deepStrictEqual(P.preferFreeModels('groq', ['a', 'b']), ['a', 'b']);
+  assert.deepStrictEqual(P.preferFreeModels('openrouter', ['a']), ['a']);
+});
