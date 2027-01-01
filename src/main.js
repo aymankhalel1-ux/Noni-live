@@ -63,7 +63,7 @@ function saveWindowState() {
 function createWindow() {
   const saved = readWindowState();
   win = new BrowserWindow({
-    width: saved.width || 470, height: saved.height || 620,
+    width: saved.width || 470, height: saved.height || 600, center: !(Number.isFinite(saved.x) && Number.isFinite(saved.y)),
     ...(Number.isFinite(saved.x) && Number.isFinite(saved.y) ? { x: saved.x, y: saved.y } : {}),
     minWidth: 400, minHeight: 520,
     title: 'Noni Live', backgroundColor: '#0b1020', autoHideMenuBar: true,
