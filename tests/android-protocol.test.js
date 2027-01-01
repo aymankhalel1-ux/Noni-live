@@ -41,7 +41,7 @@ test('live models filter', () => {
     { name: 'models/gemini-live-2.5-flash-preview', supportedGenerationMethods: ['bidiGenerateContent'] },
     { name: 'models/gemini-2.5-flash-native-audio-latest', supportedGenerationMethods: [] }
   ] });
-  assert.deepEqual(models, ['gemini-live-2.5-flash-preview', 'gemini-2.5-flash-native-audio-latest']);
+  assert.deepEqual(models, ['gemini-2.5-flash-native-audio-latest', 'gemini-live-2.5-flash-preview']);
 });
 
 test('claude and openai builders/extractors', () => {
@@ -52,7 +52,7 @@ test('claude and openai builders/extractors', () => {
   assert.equal(P.openAiText({ choices: [{ message: { content: 'أهلاً' } }] }), 'أهلاً');
 });
 
-test('0.1.5 mic permission flow and compact UI regressions', () => {
+test('mic permission flow and compact UI regressions', () => {
   const fs = require('node:fs');
   const path = require('node:path');
   const root = path.join(__dirname, '..');
@@ -74,6 +74,58 @@ test('0.1.5 mic permission flow and compact UI regressions', () => {
   assert.match(html, /position:fixed; inset:8px/);
   assert.match(html, /id="closeSettings"/);
   assert.match(html, /width:76px; height:76px/);
-  assert.match(gradle, /versionCode 15/);
-  assert.match(gradle, /versionName "0\.1\.5"/);
+  assert.match(gradle, /versionCode 16/);
+  assert.match(gradle, /versionName "0\.1\.6"/);
+});
+
+test('0.1.6 protocol matches working desktop (diff regression)', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const root = path.join(__dirname, '..');
+  const app = fs.readFileSync(path.join(root,
+    'android/app/src/main/assets/app.js'), 'utf8');
+  // Same WS endpoint + setup shape as desktop live-protocol.js
+  assert.match(P.liveUrl('k e y'),
+    /^wss:\/\/generativelanguage\.googleapis\.com\/ws\/google\.ai\.generativelanguage\.v1beta\.GenerativeService\.BidiGenerateContent\?key=k%20e%20y$/);
+  const setup = P.setupMessage('models/gemini-2.5-flash-native-audio-latest', 'Aoede', 'ar');
+  assert.equal(setup.setup.model, 'models/gemini-2.5-flash-native-audio-latest');
+  assert.deepEqual(Object.keys(setup.setup).sort(),
+    ['generationConfig', 'inputAudioTranscription', 'model',
+     'outputAudioTranscription', 'systemInstruction']);
+  // Desktop fallback models are all present, current model included
+  for (const m of ['gemini-2.5-flash-native-audio-latest',
+    'gemini-3.1-flash-live-preview',
+    'gemini-2.5-flash-native-audio-preview-12-2025',
+    'gemini-2.5-flash-preview-native-audio-dialog', 'gemini-3.8-live'])
+    assert.ok(P.LIVE_MODELS.includes(m), m);
+  // Models list: pageSize=200 + pagination token (desktop), header auth in app
+  assert.equal(P.modelsUrl(''),
+    'https://generativelanguage.googleapis.com/v1beta/models?pageSize=200');
+  assert.match(P.modelsUrl('tok/1'), /pageToken=tok%2F1$/);
+  assert.match(app, /x-goog-api-key/);
+  assert.match(app, /nextPageToken/);
+  assert.match(app, /fetchGeminiLiveModels/);
+  // Binary frames decoded like desktop
+  assert.match(app, /binaryType = 'arraybuffer'/);
+  const frame = new TextEncoder().encode(JSON.stringify({ setupComplete: {} }));
+  assert.deepEqual(P.parseWsData(frame.buffer), { setupComplete: {} });
+  assert.deepEqual(P.parseWsData('{"setupComplete":{}}'), { setupComplete: {} });
+  assert.equal(P.parseWsData(null), null);
+  // Real close code/reason surfaced in Arabic; onerror must not reject early
+  assert.match(P.wsCloseAr(1008, 'model not found'), /1008/);
+  assert.match(P.wsCloseAr(1008, 'model not found'), /model not found/);
+  assert.doesNotMatch(app, /reject\(new Error\('all models unavailable'\)\)/);
+  assert.doesNotMatch(app, /err && err\.name \? micErrorText/);
+});
+
+test('live models filter: paginated array, excludes translate/transcribe, sorted', () => {
+  const models = P.liveModelsFrom([
+    { name: 'models/gemini-3.5-live-translate-preview', supportedGenerationMethods: ['bidiGenerateContent'] },
+    { name: 'models/gemini-3.8-live', supportedGenerationMethods: ['bidiGenerateContent'] },
+    { name: 'models/gemini-2.5-flash-native-audio-latest', supportedGenerationMethods: [] },
+    { name: 'models/gemini-3.8-live', supportedGenerationMethods: ['bidiGenerateContent'] },
+    { name: 'models/gemini-3.5-transcribe-live', supportedGenerationMethods: ['bidiGenerateContent'] }
+  ]);
+  assert.deepEqual(models,
+    ['gemini-2.5-flash-native-audio-latest', 'gemini-3.8-live']);
 });

@@ -3,12 +3,48 @@
 (function (global) {
   'use strict';
 
+  // Same fallback order as the working desktop app, plus current Live models.
+  // The list discovered from the user's own key is tried before these.
   var LIVE_MODELS = [
     'gemini-2.5-flash-native-audio-latest',
-    'gemini-2.5-flash-preview-native-audio-dialog',
-    'gemini-live-2.5-flash-preview',
-    'gemini-2.0-flash-live-001'
+    'gemini-3.8-live',
+    'gemini-3.1-flash-live-preview',
+    'gemini-2.5-flash-native-audio-preview-12-2025',
+    'gemini-2.5-flash-preview-native-audio-dialog'
   ];
+
+  // Desktop lists models with pageSize=200 and x-goog-api-key header.
+  // Android used the default page size, so Live models fell off page 1.
+  function modelsUrl(pageToken) {
+    var url = 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=200';
+    if (pageToken) url += '&pageToken=' + encodeURIComponent(pageToken);
+    return url;
+  }
+
+  function wsCloseAr(code, reason) {
+    var map = {
+      1006: 'الاتصال اتقطع فجأة من غير رد من جوجل — اتأكد من الإنترنت والمفتاح',
+      1007: 'جوجل رفضت شكل رسالة الإعداد',
+      1008: 'جوجل رفضت الاتصال — الموديل مش متاح لمفتاحك أو الحد المجاني خلص',
+      1011: 'خطأ داخلي عند جوجل أو الموديل مش متاح دلوقتي',
+      1013: 'جوجل مشغولة دلوقتي، جرب بعد شوية'
+    };
+    var text = map[code] || 'الاتصال اتقفل';
+    return text + ' [كود الإغلاق: ' + (code || 'مش معروف') +
+      (reason ? ' | سبب جوجل: ' + reason : '') + ']';
+  }
+
+  // Gemini Live sends binary frames; desktop sets binaryType='arraybuffer'
+  // and decodes. Android parsed ev.data as text, so setupComplete (Blob)
+  // was silently dropped and every model looked unavailable.
+  function parseWsData(data) {
+    var text = null;
+    if (typeof data === 'string') text = data;
+    else if (data instanceof ArrayBuffer) text = new TextDecoder().decode(data);
+    else if (ArrayBuffer.isView && ArrayBuffer.isView(data)) text = new TextDecoder().decode(data);
+    if (text === null) return null;
+    try { return JSON.parse(text); } catch (e) { return null; }
+  }
 
   function liveUrl(apiKey) {
     return 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=' +
@@ -93,12 +129,24 @@
   }
 
   function liveModelsFrom(listResponse) {
-    var models = (listResponse && listResponse.models) || [];
-    return models.filter(function (m) {
-      var name = String(m.name || '');
+    var models = Array.isArray(listResponse) ? listResponse
+      : ((listResponse && listResponse.models) || []);
+    var found = [];
+    models.forEach(function (m) {
+      var name = String(m.name || '').replace(/^models\//, '');
       var methods = m.supportedGenerationMethods || [];
-      return /live|native-audio/.test(name) || methods.indexOf('bidiGenerateContent') !== -1;
-    }).map(function (m) { return String(m.name).replace(/^models\//, ''); });
+      var isLive = /live|native-audio/.test(name) ||
+        methods.indexOf('bidiGenerateContent') !== -1;
+      // Translation / transcription / TTS models cannot hold a chat.
+      if (!isLive || /translate|transcribe|tts|robotics/.test(name)) return;
+      if (found.indexOf(name) === -1) found.push(name);
+    });
+    // Preferred known models first, in fallback order; rest as listed.
+    return found.sort(function (a, b) {
+      var ia = LIVE_MODELS.indexOf(a), ib = LIVE_MODELS.indexOf(b);
+      if (ia === -1) ia = 999; if (ib === -1) ib = 999;
+      return ia - ib;
+    });
   }
 
   function claudeBody(model, history) {
@@ -132,6 +180,9 @@
   var api = {
     LIVE_MODELS: LIVE_MODELS,
     liveUrl: liveUrl,
+    modelsUrl: modelsUrl,
+    wsCloseAr: wsCloseAr,
+    parseWsData: parseWsData,
     setupMessage: setupMessage,
     audioChunkMessage: audioChunkMessage,
     textTurnMessage: textTurnMessage,

@@ -36,25 +36,55 @@
     settings.language = $('language').value;
     localStorage.setItem('noni-live-settings', JSON.stringify(settings));
   }
-  function keyOf(name) { return bridge ? bridge.getKey(name) : ''; }
+  function keyOf(name) { return bridge ? String(bridge.getKey(name) || '').trim() : ''; }
   function refreshKeyStates() {
     [['gemini', 'geminiKeyState'], ['claude', 'claudeKeyState'], ['openai', 'openaiKeyState']]
       .forEach(function (pair) {
         $(pair[1]).textContent = bridge && bridge.hasKey(pair[0]) ? '— محفوظ مشفر ✅' : '— مش محفوظ';
       });
   }
+  var discoveredModels = Array.isArray(settings.geminiLiveModels)
+    ? settings.geminiLiveModels : [];
   function fillModels(models) {
     var sel = $('geminiModel');
+    var keep = sel.value || settings.geminiModel;
     sel.innerHTML = '';
     (models && models.length ? models : P.LIVE_MODELS).forEach(function (m) {
       var o = document.createElement('option');
       o.value = m; o.textContent = m;
       sel.appendChild(o);
     });
-    if (settings.geminiModel) sel.value = settings.geminiModel;
+    if (keep && Array.prototype.some.call(sel.options, function (o) { return o.value === keep; }))
+      sel.value = keep;
+  }
+  // List ALL models for the key (paginated, pageSize=200, header auth —
+  // exactly like desktop), keep the Live ones, persist and populate.
+  function fetchGeminiLiveModels(key) {
+    var all = [], token = '', pages = 0;
+    function next() {
+      return http('GET', P.modelsUrl(token), { 'x-goog-api-key': key }, '')
+        .then(function (res) {
+          if (res.error || res.status >= 400) {
+            var e = new Error('HTTP ' + (res.status || '') + ' ' +
+              String(res.error || res.body || '').slice(0, 200));
+            e.name = 'LiveConnectionError'; e.isLive = true;
+            throw e;
+          }
+          var data = JSON.parse(res.body);
+          all = all.concat(data.models || []);
+          token = data.nextPageToken || '';
+          if (token && ++pages < 5) return next();
+          discoveredModels = P.liveModelsFrom(all);
+          settings.geminiLiveModels = discoveredModels;
+          localStorage.setItem('noni-live-settings', JSON.stringify(settings));
+          fillModels(discoveredModels);
+          return discoveredModels;
+        });
+    }
+    return next();
   }
   function restore() {
-    fillModels(null);
+    fillModels(discoveredModels);
     if (settings.provider) $('provider').value = settings.provider;
     if (settings.geminiModelManual) $('geminiModelManual').value = settings.geminiModelManual;
     if (settings.claudeModel) $('claudeModel').value = settings.claudeModel;
@@ -155,12 +185,12 @@
     return ensureNativeMic().then(function (granted) {
       if (!granted) {
         var denied = new Error('Android microphone permission was not granted');
-        denied.name = 'NotAllowedError';
+        denied.name = 'NotAllowedError'; denied.isMic = true;
         throw denied;
       }
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         var unsupported = new Error('mediaDevices unavailable, secureContext=' + window.isSecureContext);
-        unsupported.name = 'NotSupportedError';
+        unsupported.name = 'NotSupportedError'; unsupported.isMic = true;
         throw unsupported;
       }
       var attempts = [
@@ -169,10 +199,11 @@
         { audio: true }
       ];
       var chain = Promise.reject(new Error('start'));
+      var tagMic = function (e) { if (e) e.isMic = true; throw e; };
       attempts.forEach(function (c) {
         chain = chain.catch(function () { return navigator.mediaDevices.getUserMedia(c); });
       });
-      return chain;
+      return chain.catch(tagMic);
     });
   }
   function micErrorText(err) {
@@ -244,11 +275,10 @@
   var pendingUserBubble = null, pendingNoniBubble = null;
 
   function chosenGeminiModels() {
-    var manual = $('geminiModelManual').value.trim();
+    var manual = $('geminiModelManual').value.trim().replace(/^models\//, '');
     var list = [];
-    if (manual) list.push(manual);
-    if ($('geminiModel').value) list.push($('geminiModel').value);
-    P.LIVE_MODELS.forEach(function (m) { if (list.indexOf(m) === -1) list.push(m); });
+    [manual, $('geminiModel').value].concat(discoveredModels, P.LIVE_MODELS)
+      .forEach(function (m) { if (m && list.indexOf(m) === -1) list.push(m); });
     return list;
   }
 
@@ -260,42 +290,75 @@
       $('settings').classList.add('open');
       return Promise.reject(new Error('no key'));
     }
+    // Populate candidates from the key itself first (desktop behaviour);
+    // a list failure must not block trying the fallback models.
+    var prepare = discoveredModels.length
+      ? Promise.resolve()
+      : fetchGeminiLiveModels(key).catch(function () { return null; });
+    return prepare.then(function () { return connectWithModel(key, opts, 0, null); });
+  }
+
+  function connectWithModel(key, opts, index, lastClose) {
     var models = chosenGeminiModels();
-    var index = opts.modelIndex || 0;
+    if (index >= models.length) {
+      var err = new Error('كل موديلات Live فشلت. ' +
+        (lastClose ? P.wsCloseAr(lastClose.code, lastClose.reason)
+          : 'اتأكد من المفتاح والإنترنت، أو الحد المجاني خلص — جرب بعد شوية.'));
+      err.name = 'LiveConnectionError'; err.isLive = true;
+      return Promise.reject(err);
+    }
     return new Promise(function (resolve, reject) {
       var ws = new WebSocket(P.liveUrl(key));
-      var settled = false;
+      ws.binaryType = 'arraybuffer'; // Gemini sends binary frames (desktop too)
+      var settled = false, closeInfo = null;
       session = { ws: ws, modelIndex: index, preview: !!opts.preview };
+      var timer = setTimeout(function () {
+        if (!settled) { try { ws.close(); } catch (e) {} }
+      }, 20000);
+      function fail(info) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        bubble('موديل ' + models[index] + ' فشل: ' +
+          P.wsCloseAr(info && info.code, info && info.reason) + ' — بجرب اللي بعده…', 'sys');
+        connectWithModel(key, opts, index + 1, info).then(resolve, reject);
+      }
       ws.onopen = function () {
         ws.send(JSON.stringify(P.setupMessage(models[index], $('voice').value, $('language').value)));
       };
       ws.onmessage = function (ev) {
-        var msg;
-        try { msg = JSON.parse(ev.data); } catch (e) { return; }
-        if (msg.setupComplete) {
-          settled = true;
-          setStatus('بيسمعك دلوقتي، اتكلم', 'listening');
-          resolve(session);
-          if (opts.onReady) opts.onReady(session);
-          return;
-        }
-        handleServer(msg);
+        var handle = function (msg) {
+          if (!msg) return;
+          if (msg.setupComplete) {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              setStatus('بيسمعك دلوقتي، اتكلم', 'listening');
+              resolve(session);
+              if (opts.onReady) opts.onReady(session);
+            }
+            return;
+          }
+          handleServer(msg);
+        };
+        if (ev.data && typeof ev.data.text === 'function') {
+          ev.data.text().then(function (t) {
+            try { handle(JSON.parse(t)); } catch (e) {}
+          });
+        } else handle(P.parseWsData(ev.data));
       };
-      ws.onerror = function () {
-        if (!settled) reject(new Error('ws error'));
-      };
-      ws.onclose = function () {
+      // onerror always precedes onclose; wait for the close code/reason
+      // instead of rejecting early and losing the fallback chain.
+      ws.onerror = function () { closeInfo = closeInfo || { code: 1006, reason: '' }; };
+      ws.onclose = function (ev) {
+        var info = { code: ev.code, reason: ev.reason || '' };
         var wasSession = session && session.ws === ws;
-        if (wasSession) session = null;
-        if (!settled && index + 1 < models.length) {
-          bubble('موديل ' + models[index] + ' مش متاح، بجرب اللي بعده…', 'sys');
-          connectLive({ modelIndex: index + 1, preview: opts.preview, onReady: opts.onReady })
-            .then(resolve, reject);
-        } else if (!settled) {
-          reject(new Error('all models unavailable'));
-        } else if (wasSession && talking) {
+        if (wasSession && settled) session = null;
+        if (!settled) fail(info);
+        else if (wasSession && talking) {
           stopTalking();
-          setStatus('الاتصال اتقفل — دوس «ابدأ الكلام» تاني');
+          setStatus('الاتصال اتقفل: ' + P.wsCloseAr(info.code, info.reason) +
+            ' — دوس «ابدأ الكلام» تاني');
         }
       };
     });
@@ -363,8 +426,9 @@
     }).then(function () {
       return connectLive({});
     }).catch(function (err) {
-      var text = err && err.name ? micErrorText(err)
-        : 'الاتصال فشل — الموديلات مش متاحة أو الحد المجاني خلص، جرب بعد شوية';
+      var text = err && err.isMic ? micErrorText(err)
+        : (err && err.message) ||
+          'الاتصال فشل — الموديلات مش متاحة أو الحد المجاني خلص، جرب بعد شوية';
       bubble(text, 'sys');
       stopTalking();
       setStatus(text);
@@ -387,8 +451,9 @@
         s.ws.send(JSON.stringify(P.textTurnMessage(text)));
       };
       if (session && session.ws.readyState === WebSocket.OPEN) send(session);
-      else connectLive({ onReady: send }).catch(function () {
-        bubble('مش قادرة أوصل لـGemini Live — اختبر الاتصال من الإعدادات.', 'sys');
+      else connectLive({ onReady: send }).catch(function (err) {
+        bubble((err && err.message) ||
+          'مش قادرة أوصل لـGemini Live — اختبر الاتصال من الإعدادات.', 'sys');
       });
       return;
     }
@@ -480,15 +545,12 @@
     var key = $('geminiKey').value.trim() || keyOf('gemini');
     if (!key) { bubble('حط مفتاح Gemini الأول.', 'sys'); return; }
     bubble('بختبر اتصال Gemini…', 'sys');
-    http('GET', 'https://generativelanguage.googleapis.com/v1beta/models?key=' +
-      encodeURIComponent(key), {}, '').then(function (res) {
-      if (res.error || res.status >= 400) {
-        bubble('اختبار Gemini فشل: ' + (res.error || res.status), 'sys'); return;
-      }
-      var models = P.liveModelsFrom(JSON.parse(res.body));
-      fillModels(models);
-      bubble('اتصال Gemini شغال ✅ موديلات Live المتاحة لمفتاحك: ' +
-        (models.length ? models.join('، ') : 'مفيش في القائمة، هيتجرب الافتراضي'), 'sys');
+    fetchGeminiLiveModels(key).then(function (models) {
+      bubble('اتصال Gemini شغال ✅ موديلات Live المتاحة لمفتاحك (' + models.length + '): ' +
+        (models.length ? models.join('، ')
+          : 'مفيش موديل Live ظاهر لمفتاحك — هيتجرب الاحتياطي، ولو فشل يبقى المفتاح أو الحد المجاني'), 'sys');
+    }).catch(function (err) {
+      bubble('اختبار Gemini فشل: ' + ((err && err.message) || err), 'sys');
     });
   });
   $('testClaude').addEventListener('click', function () {
