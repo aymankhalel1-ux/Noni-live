@@ -40,9 +40,32 @@ function cleanBaseUrl(u) {
   return base;
 }
 
+const windowStatePath = () => path.join(app.getPath('userData'), 'window-state.json');
+function readWindowState() {
+  try {
+    const s = JSON.parse(fs.readFileSync(windowStatePath(), 'utf8'));
+    const out = {};
+    if (Number.isFinite(s.width)) out.width = Math.min(900, Math.max(400, Math.round(s.width)));
+    if (Number.isFinite(s.height)) out.height = Math.min(1000, Math.max(520, Math.round(s.height)));
+    if (Number.isFinite(s.x)) out.x = Math.round(s.x);
+    if (Number.isFinite(s.y)) out.y = Math.round(s.y);
+    return out;
+  } catch { return {}; }
+}
+function saveWindowState() {
+  if (!win || win.isDestroyed()) return;
+  try {
+    fs.mkdirSync(path.dirname(windowStatePath()), { recursive: true });
+    fs.writeFileSync(windowStatePath(), JSON.stringify(win.getBounds()));
+  } catch {}
+}
+
 function createWindow() {
+  const saved = readWindowState();
   win = new BrowserWindow({
-    width: 520, height: 780, minWidth: 420, minHeight: 600,
+    width: saved.width || 470, height: saved.height || 620,
+    ...(Number.isFinite(saved.x) && Number.isFinite(saved.y) ? { x: saved.x, y: saved.y } : {}),
+    minWidth: 400, minHeight: 520,
     title: 'Noni Live', backgroundColor: '#0b1020', autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -50,7 +73,11 @@ function createWindow() {
     }
   });
   win.loadFile(path.join(__dirname, 'index.html'));
-  win.on('close', (e) => { if (!app.isQuitting) { e.preventDefault(); win.hide(); } });
+  let saveTimer = null;
+  const queueSave = () => { clearTimeout(saveTimer); saveTimer = setTimeout(saveWindowState, 400); };
+  win.on('resize', queueSave);
+  win.on('move', queueSave);
+  win.on('close', (e) => { saveWindowState(); if (!app.isQuitting) { e.preventDefault(); win.hide(); } });
 }
 
 app.whenReady().then(() => {
