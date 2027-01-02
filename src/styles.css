@@ -76,3 +76,47 @@ body.speaking #orb { animation:pulse .55s ease-in-out infinite; }
 #providerSettings summary .sumKey { color:#8fa3ff; font-size:12px; font-weight:400; margin-inline-start:8px; }
 .warn { color:#ffd23f; font-size:13px; line-height:1.6; margin-top:6px; }
 .autoSettings { display:flex; gap:8px; align-items:center; color:#b9c4ff; cursor:pointer; }
+
+/* 0.1.8: مرفقات وإملاء وحالة مزودين + منع أي تجاوز أفقي */
+html, body { max-width:100vw; overflow-x:hidden; }
+* { min-width:0; }
+#modelBtnMode { color:#37d67a; font-size:12px; font-weight:700; white-space:nowrap; }
+.modelRow .mBody { flex:1; overflow-wrap:anywhere; }
+.modelRow .mMode { color:#37d67a; font-size:12px; font-weight:700; margin-inline-start:7px; }
+.modelRow .mModel { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:100%; }
+.modelRow .mDesc, .modelRow .mKey { overflow-wrap:anywhere; }
+#settings { overflow-x:hidden; }
+#settings label, #settings .hint, #settings .warn, #providerSettings summary,
+#providerSettings .hint { overflow-wrap:anywhere; word-break:break-word; max-width:100%; }
+#settings input, #settings select { max-width:100%; text-overflow:ellipsis; }
+#settings button { max-width:100%; overflow-wrap:anywhere; }
+#status { overflow-wrap:anywhere; padding:0 6px; }
+#attachWrap { position:relative; flex:none; }
+#attachBtn, #dictateBtn { background:#111736; border:1px solid #33408a; color:#e8ecff;
+  border-radius:999px; width:46px; height:46px; font-size:19px; cursor:pointer; flex:none; }
+#attachBtn:disabled, #sendBtn:disabled { opacity:.45; cursor:wait; }
+#dictateBtn.on { background:#d64545; border-color:#d64545; }
+#attachMenu { position:absolute; bottom:calc(100% + 8px); inset-inline-start:0; z-index:7;
+  background:#111736; border:1px solid #33408a; border-radius:14px; padding:6px;
+  min-width:190px; box-shadow:0 14px 40px rgba(0,0,0,.55); }
+#attachMenu button { display:block; width:100%; text-align:right; background:none; border:0;
+  color:#e8ecff; border-radius:10px; padding:10px 12px; font-size:15px; cursor:pointer; }
+#attachMenu button:hover { background:#1c2658; }
+#attachPreview { display:flex; gap:9px; align-items:center; margin:0 14px 8px;
+  background:#111736; border:1px solid #33408a; border-radius:12px; padding:7px 10px; }
+#attachPreview[hidden] { display:none; }
+.attachThumb { width:44px; height:44px; object-fit:cover; border-radius:8px; flex:none; background:#000; }
+.attachName { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13.5px; }
+.attachWarn { color:#ffd23f; font-size:12.5px; overflow-wrap:anywhere; }
+.attachRemove { background:none; border:1px solid #7a3348; color:#ffb3b3; border-radius:999px;
+  width:28px; height:28px; cursor:pointer; flex:none; }
+#attachHint { padding:0 16px 10px; text-align:center; overflow-wrap:anywhere; }
+#cancelBtn { background:#3a1626; border:1px solid #7a3348; color:#ffb3b3; border-radius:999px;
+  padding:11px 16px; cursor:pointer; font-weight:700; flex:none; }
+#inputRow { align-items:center; }
+#modelBtn { flex-wrap:wrap; row-gap:1px; border-radius:18px; }
+#modelBtnName { white-space:nowrap; }
+#modelBtnMode { white-space:nowrap; font-size:11.5px; }
+#modelBtnModel { flex-basis:100%; max-width:100%; text-align:center; }
+#modelMenu { max-height:300px; }
+.modelRow .mMode { display:inline-block; }

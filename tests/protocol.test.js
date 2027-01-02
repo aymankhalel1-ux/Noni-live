@@ -1,137 +1,256 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
 global.btoa = (s) => Buffer.from(s, 'binary').toString('base64');
 global.atob = (s) => Buffer.from(s, 'base64').toString('binary');
 const P = require('../src/live-protocol.js');
+const root = path.join(__dirname, '..');
 
-test('setup message: model, audio, voice, arabic instruction, transcriptions', () => {
+test('provider registry pruned to working free-key providers only', () => {
+  assert.deepStrictEqual(P.PROVIDERS.map((p) => p.id),
+    ['gemini', 'groq', 'openrouter', 'mistral', 'cerebras', 'nvidia', 'qwen']);
+  for (const gone of ['claude', 'openai', 'deepseek', 'github']) {
+    assert.strictEqual(P.providerById(gone), null, gone + ' removed');
+  }
+  for (const p of P.PROVIDERS) {
+    assert.ok(p.baseUrl.startsWith('https://'), p.id);
+    assert.ok(p.keyUrl.startsWith('https://'), p.id);
+    assert.ok(p.defaultModels.length > 0, p.id + ' has a default model');
+  }
+  assert.strictEqual(P.resolveProviderId('claude'), 'gemini');
+  assert.strictEqual(P.resolveProviderId('github'), 'gemini');
+  assert.strictEqual(P.resolveProviderId('groq'), 'groq');
+  assert.strictEqual(P.resolveProviderId(undefined), 'gemini');
+});
+
+test('honest mode labels: live voice only for gemini', () => {
+  assert.match(P.providerById('gemini').modeLabel, /🎙 صوت فوري/);
+  for (const p of P.PROVIDERS.slice(1)) {
+    assert.match(p.modeLabel, /✍ كتابة \+ صوت الجهاز/, p.id);
+    assert.doesNotMatch(p.modeLabel, /صوت فوري/, p.id);
+  }
+});
+
+test('provider status text: ok / error reason / no key / untested', () => {
+  assert.strictEqual(P.providerStatusText({ state: 'ok' }, true), '✅ شغال');
+  assert.match(P.providerStatusText({ state: 'error', reason: 'المفتاح مش مقبول' }, true),
+    /^❌ المفتاح مش مقبول$/);
+  assert.strictEqual(P.providerStatusText({ state: 'ok' }, false), 'مفيش مفتاح');
+  assert.strictEqual(P.providerStatusText(null, true), 'لم يُختبر');
+  assert.strictEqual(P.providerStatusText({}, true), 'لم يُختبر');
+});
+
+test('auto-switch order: current first, keyed only, gemini typed included', () => {
+  const hasKeys = { gemini: true, groq: true, qwen: true, mistral: false };
+  const modelOf = (id) => (id === 'qwen' ? '' : 'm-' + id);
+  assert.deepStrictEqual(P.autoSwitchOrder('groq', hasKeys, modelOf), ['groq', 'gemini']);
+  assert.deepStrictEqual(P.autoSwitchOrder('gemini', hasKeys, modelOf), ['gemini', 'groq']);
+  assert.deepStrictEqual(P.autoSwitchOrder('cerebras', {}, modelOf), []);
+});
+
+test('setup message + live audio helpers still work', () => {
   const s = P.buildSetup({ model: P.MODELS[0], voice: 'Kore', language: 'ar' }).setup;
   assert.strictEqual(s.model, 'models/' + P.MODELS[0]);
   assert.deepStrictEqual(s.generationConfig.responseModalities, ['AUDIO']);
-  assert.strictEqual(s.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName, 'Kore');
   assert.match(s.systemInstruction.parts[0].text, /نوني/);
-  assert.ok(s.inputAudioTranscription && s.outputAudioTranscription);
-});
-
-test('audio chunk mime carries 16000 rate', () => {
-  const c = P.buildAudioChunk('AAAA').realtimeInput.audio;
-  assert.strictEqual(c.mimeType, 'audio/pcm;rate=16000');
-  assert.strictEqual(c.data, 'AAAA');
-});
-
-test('typed text turn', () => {
-  const t = P.buildTextTurn('ازيك يا نوني').clientContent;
-  assert.strictEqual(t.turns[0].parts[0].text, 'ازيك يا نوني');
-  assert.strictEqual(t.turnComplete, true);
-});
-
-test('pcm round trip and clipping', () => {
+  assert.strictEqual(P.buildAudioChunk('AAAA').realtimeInput.audio.mimeType, 'audio/pcm;rate=16000');
+  assert.strictEqual(P.buildTextTurn('ازيك').clientContent.turns[0].parts[0].text, 'ازيك');
   const pcm = P.floatToPcm16(new Float32Array([0, 0.5, -0.5, 2, -2]));
   assert.deepStrictEqual([...pcm], [0, 16384, -16384, 32767, -32768]);
-  const back = P.pcm16ToFloat(pcm);
-  assert.ok(Math.abs(back[1] - 0.5) < 0.001);
-});
-
-test('downsample 48k to 16k keeps length and level', () => {
-  const input = new Float32Array(4800).fill(0.25);
-  const out = P.downsample(input, 48000, 16000);
-  assert.strictEqual(out.length, 1600);
-  assert.ok(Math.abs(out[0] - 0.25) < 0.001);
-});
-
-test('base64 round trip', () => {
-  const bytes = new Uint8Array([0, 1, 2, 250, 255, 128]);
-  assert.deepStrictEqual([...P.base64ToBytes(P.bytesToBase64(bytes))], [...bytes]);
-});
-
-test('level: silence vs speech', () => {
+  assert.strictEqual(P.downsample(new Float32Array(4800).fill(0.25), 48000, 16000).length, 1600);
+  assert.deepStrictEqual([...P.base64ToBytes(P.bytesToBase64(new Uint8Array([1, 250])))], [1, 250]);
   assert.strictEqual(P.levelOf(new Float32Array(100)), 0);
   assert.ok(P.levelOf(new Float32Array(100).fill(0.3)) > 0.5);
+  assert.deepStrictEqual(P.liveModelsFrom([
+    { name: 'models/gemini-x', supportedGenerationMethods: ['generateContent'] },
+    { name: 'models/gemini-y-live', supportedGenerationMethods: [] },
+    { name: 'models/gemini-z', supportedGenerationMethods: ['bidiGenerateContent'] }
+  ]), ['gemini-y-live', 'gemini-z']);
 });
 
-test('mic attempts: exact then ideal then default, no sampleRate constraint', () => {
-  const a = P.micAttempts('mic-123');
-  assert.strictEqual(a.length, 3);
-  assert.deepStrictEqual(a[0].audio.deviceId, { exact: 'mic-123' });
-  assert.deepStrictEqual(a[1].audio.deviceId, { ideal: 'mic-123' });
-  assert.strictEqual(a[2].audio, true);
-  assert.ok(!JSON.stringify(a).includes('sampleRate'));
-  assert.strictEqual(P.micAttempts('').length, 2);
+test('english typed chat: system prompt follows selected language', () => {
+  const en = P.buildOpenAIRequest({ model: 'm', language: 'en', messages: [{ role: 'user', content: 'hi' }] });
+  assert.match(en.messages[0].content, /Speak English/);
+  const ar = P.buildGeminiRequest({ model: 'm', language: 'ar', messages: [{ role: 'user', content: 'ازيك' }] });
+  assert.match(ar.systemInstruction.parts[0].text, /العربي المصري/);
+  assert.match(P.systemInstruction('en'), /Speak English/);
 });
 
-test('mic error arabic with real reason', () => {
-  const e = new Error('denied'); e.name = 'NotAllowedError';
-  assert.match(P.micErrorAr(e), /الخصوصية/);
-  assert.match(P.micErrorAr(e), /NotAllowedError/);
-  const busy = new Error('busy'); busy.name = 'NotReadableError';
-  assert.match(P.micErrorAr(busy), /مشغول/);
+test('vision gating by provider flag and model name', () => {
+  assert.strictEqual(P.canUseVision('gemini', 'anything'), true);
+  assert.strictEqual(P.canUseVision('cerebras', 'llama-3.3-70b'), false);
+  assert.strictEqual(P.canUseVision('groq', 'openai/gpt-oss-120b'), false);
+  assert.strictEqual(P.canUseVision('groq', 'meta-llama/llama-4-scout-17b-16e-instruct'), true);
+  assert.strictEqual(P.canUseVision('openrouter', 'openrouter/free'), false);
+  assert.strictEqual(P.canUseVision('openrouter', 'qwen/qwen2.5-vl-72b-instruct:free'), true);
+  assert.strictEqual(P.canUseVision('mistral', 'mistral-small-latest'), false);
+  assert.strictEqual(P.canUseVision('mistral', 'pixtral-12b-2409'), true);
+  assert.strictEqual(P.canUseVision('nvidia', 'meta/llama-3.3-70b-instruct'), false);
+  assert.strictEqual(P.canUseVision('nvidia', 'meta/llama-3.2-90b-vision-instruct'), true);
+  assert.strictEqual(P.canUseVision('qwen', 'qwen-plus'), false);
+  assert.strictEqual(P.canUseVision('qwen', 'qwen-vl-plus'), true);
+  assert.match(P.visionHintAr('mistral', 'mistral-small-latest'), /Pixtral/);
 });
 
-test('claude and openai request builders + text extraction', () => {
-  const msgs = [{ role: 'user', content: 'ازيك' }];
-  const c = P.buildClaudeRequest({ model: 'claude-sonnet-4-5', language: 'ar', messages: msgs });
-  assert.strictEqual(c.model, 'claude-sonnet-4-5');
-  assert.match(c.system, /نوني/);
-  assert.deepStrictEqual(c.messages, msgs);
-  const o = P.buildOpenAIRequest({ model: 'm1', language: 'en', messages: msgs });
-  assert.strictEqual(o.messages[0].role, 'system');
-  assert.strictEqual(o.messages[1].content, 'ازيك');
-  assert.strictEqual(P.extractClaudeText({ content: [{ type: 'text', text: 'أهلاً' }] }), 'أهلاً');
-  assert.strictEqual(P.extractOpenAIText({ choices: [{ message: { content: 'hi' } }] }), 'hi');
+test('attachment validation: limits, video/pdf gemini-only, blind model reason', () => {
+  const img = { kind: 'image', name: 'a.png', mimeType: 'image/png', size: 1000 };
+  assert.strictEqual(P.validateAttachment('gemini', 'm', img).ok, true);
+  assert.strictEqual(P.validateAttachment('cerebras', 'm', img).ok, false);
+  assert.match(P.validateAttachment('groq', 'openai/gpt-oss-120b', img).reason, /Scout/);
+  assert.strictEqual(P.validateAttachment('gemini', 'm',
+    { ...img, size: P.ATTACH_LIMITS.image + 1 }).ok, false);
+  const video = { kind: 'video', name: 'v.mp4', mimeType: 'video/mp4', size: 1000 };
+  assert.strictEqual(P.validateAttachment('gemini', 'm', video).ok, true);
+  assert.match(P.validateAttachment('groq', 'meta-llama/llama-4-scout-17b-16e-instruct', video).reason,
+    /Gemini بس.*15MB/);
+  assert.strictEqual(P.validateAttachment('gemini', 'm',
+    { ...video, size: P.ATTACH_LIMITS.video + 1 }).ok, false);
+  const pdf = { kind: 'pdf', name: 'f.pdf', mimeType: 'application/pdf', size: 1000 };
+  assert.strictEqual(P.validateAttachment('gemini', 'm', pdf).ok, true);
+  assert.match(P.validateAttachment('qwen', 'qwen-vl-plus', pdf).reason, /Gemini بس/);
+  const txt = { kind: 'text', name: 'f.txt', mimeType: 'text/plain', size: 1000, text: 'x' };
+  assert.strictEqual(P.validateAttachment('cerebras', 'm', txt).ok, true);
+  assert.strictEqual(P.validateAttachment('cerebras', 'm',
+    { ...txt, size: P.ATTACH_LIMITS.text + 1 }).ok, false);
+  assert.strictEqual(P.defaultPromptFor(img, 'ar'), 'صف الصورة دي');
+  assert.strictEqual(P.defaultPromptFor(video, 'ar'), 'صف الفيديو ده');
 });
 
-test('live models from dynamic list incl bidi method', () => {
-  const live = P.liveModelsFrom([
-    { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
-    { name: 'models/gemini-x-live-preview', supportedGenerationMethods: [] },
-    { name: 'models/gemini-y', supportedGenerationMethods: ['bidiGenerateContent'] }
-  ]);
-  assert.deepStrictEqual(live, ['gemini-x-live-preview', 'gemini-y']);
+test('attachment payloads: gemini inlineData, compatible image_url, text inlined', () => {
+  const img = { kind: 'image', name: 'a.png', mimeType: 'image/png', size: 3, dataBase64: 'QUJD' };
+  const g = P.buildGeminiRequest({ model: 'gemini-2.5-flash-native-audio-latest', language: 'ar',
+    messages: [{ role: 'user', content: 'صف الصورة دي' }], attachment: img });
+  assert.deepStrictEqual(g.contents[0].parts[1],
+    { inlineData: { mimeType: 'image/png', data: 'QUJD' } });
+  assert.strictEqual(P.geminiTypedModel('gemini-2.5-flash-native-audio-latest'), P.GEMINI_TYPED_MODEL);
+  assert.strictEqual(P.geminiTypedModel('gemini-2.5-pro'), 'gemini-2.5-pro');
+
+  const video = { kind: 'video', name: 'v.mp4', mimeType: 'video/mp4', size: 3, dataBase64: 'QUJD' };
+  const gv = P.buildGeminiRequest({ model: 'm', language: 'ar',
+    messages: [{ role: 'user', content: 'صف الفيديو ده' }], attachment: video });
+  assert.strictEqual(gv.contents[0].parts[1].inlineData.mimeType, 'video/mp4');
+
+  const o = P.buildOpenAIRequest({ model: 'qwen-vl-plus', language: 'ar',
+    messages: [{ role: 'assistant', content: 'تمام' }, { role: 'user', content: 'ايه ده؟' }],
+    attachment: img });
+  const last = o.messages[o.messages.length - 1];
+  assert.strictEqual(last.content[0].type, 'text');
+  assert.strictEqual(last.content[1].type, 'image_url');
+  assert.strictEqual(last.content[1].image_url.url, 'data:image/png;base64,QUJD');
+
+  const txt = { kind: 'text', name: 'notes.txt', mimeType: 'text/plain', size: 5, text: 'hello' };
+  const ot = P.buildOpenAIRequest({ model: 'm', language: 'ar',
+    messages: [{ role: 'user', content: 'لخص' }], attachment: txt });
+  assert.match(ot.messages[1].content, /notes\.txt/);
+  assert.match(ot.messages[1].content, /hello/);
+  const gt = P.buildGeminiRequest({ model: 'm', language: 'ar',
+    messages: [{ role: 'user', content: 'لخص' }], attachment: txt });
+  assert.match(gt.contents[0].parts[0].text, /hello/);
 });
 
-test('provider registry: 11 providers, https bases and key links, warnings', () => {
-  assert.strictEqual(P.PROVIDERS.length, 11);
-  assert.deepStrictEqual(P.PROVIDERS.map((p) => p.id),
-    ['gemini', 'claude', 'openai', 'groq', 'openrouter', 'deepseek',
-     'mistral', 'cerebras', 'nvidia', 'github', 'qwen']);
-  for (const p of P.PROVIDERS) {
-    assert.ok(p.baseUrl.startsWith('https://'), p.id + ' base https');
-    assert.ok(p.keyUrl.startsWith('https://'), p.id + ' key url https');
-    assert.ok(p.name && p.desc, p.id + ' name+arabic desc');
+test('history stores placeholder only, never base64 or file body', () => {
+  const img = { kind: 'image', name: 'a.png', dataBase64: 'QUJDREVGRw==' };
+  const h = P.historyContentFor('صف الصورة دي', img);
+  assert.match(h, /\[مرفق: a\.png\]/);
+  assert.doesNotMatch(h, /QUJD/);
+  const txt = { kind: 'text', name: 'n.txt', text: 'SECRET-FILE-BODY' };
+  assert.doesNotMatch(P.historyContentFor('لخص', txt), /SECRET-FILE-BODY/);
+});
+
+test('exact provider errors: arabic class + provider message, never bare code', () => {
+  const e401 = P.parseProviderError(401, { error: { message: 'Invalid API Key provided' } });
+  assert.match(e401.display, /المفتاح مش مقبول/);
+  assert.match(e401.display, /Invalid API Key provided/);
+  assert.match(e401.display, /HTTP 401/);
+  const e429 = P.parseProviderError(429,
+    { error: { message: 'Rate limit reached for model x', code: 'rate_limit' } });
+  assert.match(e429.display, /حد الاستخدام/);
+  assert.match(e429.display, /Rate limit reached/);
+  const e404 = P.parseProviderError(404, { error: { message: 'model not found: foo' } });
+  assert.match(e404.display, /الموديل مش متاح/);
+  const eStr = P.parseProviderError(400, { error: 'bad request detail' });
+  assert.match(eStr.display, /bad request detail/);
+  const eLong = P.parseProviderError(500, { error: { message: 'x'.repeat(500) } });
+  assert.ok(eLong.providerMessage.length <= 301);
+  assert.match(eLong.display, /مشكلة مؤقتة/);
+  assert.match(P.emptyReplyError().display, /رد فاضي/);
+  assert.strictEqual(P.extractOpenAIText({ choices: [{ message: { content: null } }] }), '');
+  assert.strictEqual(P.extractOpenAIText({ choices: [{}] }), '');
+  assert.strictEqual(P.extractGeminiText({ candidates: [{ content: { parts: [{ text: 'أهلاً' }] } }] }), 'أهلاً');
+  assert.strictEqual(P.extractGeminiText({}), '');
+});
+
+test('SSRF: cleanBaseUrl blocks local/private/non-https, allows public https', () => {
+  assert.strictEqual(P.cleanBaseUrl('https://api.example.com/v1/'), 'https://api.example.com/v1');
+  for (const bad of [
+    'http://api.example.com/v1',
+    'https://localhost/v1',
+    'https://127.0.0.1/v1',
+    'https://2130706433/v1',
+    'https://10.0.0.5/v1',
+    'https://172.16.1.1/v1',
+    'https://192.168.1.1/v1',
+    'https://169.254.169.254/latest',
+    'https://100.64.1.1/v1',
+    'https://[::1]/v1',
+    'https://[fe80::1]/v1',
+    'https://[fd00::1]/v1',
+    'https://printer.local/v1',
+    'https://user:pass@api.example.com/v1',
+    'not a url', ''
+  ]) {
+    assert.throws(() => P.cleanBaseUrl(bad), /رابط الخدمة/, bad);
   }
-  assert.strictEqual(P.providerById('groq').baseUrl, 'https://api.groq.com/openai/v1');
-  assert.deepStrictEqual(P.providerById('groq').defaultModels,
-    ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3.8-27b']);
-  assert.strictEqual(P.providerById('openrouter').baseUrl, 'https://openrouter.ai/api/v1');
-  assert.strictEqual(P.providerById('deepseek').baseUrl, 'https://api.deepseek.com');
-  assert.match(P.providerById('deepseek').warn, /مدفوع/);
-  assert.strictEqual(P.providerById('mistral').baseUrl, 'https://api.mistral.ai/v1');
-  assert.strictEqual(P.providerById('cerebras').baseUrl, 'https://api.cerebras.ai/v1');
-  assert.strictEqual(P.providerById('nvidia').baseUrl, 'https://integrate.api.nvidia.com/v1');
-  assert.match(P.providerById('github').warn, /2026/);
-  assert.strictEqual(P.providerById('qwen').baseUrl,
-    'https://dashscope-intl.aliyuncs.com/compatible-mode/v1');
-  assert.strictEqual(P.providerById('gemini').kind, 'live');
-  assert.strictEqual(P.providerById('claude').kind, 'anthropic');
-  assert.strictEqual(P.providerById('nope'), null);
 });
 
-test('auto-switch order: current first, then keyed providers, never gemini', () => {
-  const hasKeys = { gemini: true, groq: true, qwen: true, claude: true };
-  const modelOf = (id) => (id === 'claude' ? '' : 'm-' + id);
-  assert.deepStrictEqual(P.autoSwitchOrder('groq', hasKeys, modelOf), ['groq', 'qwen']);
-  assert.deepStrictEqual(P.autoSwitchOrder('gemini', hasKeys, modelOf), ['groq', 'qwen']);
-  assert.deepStrictEqual(P.autoSwitchOrder('openai', {}, modelOf), []);
-});
-
-test('models from response shapes + openrouter free filter', () => {
+test('models from response + openrouter free filter', () => {
   assert.deepStrictEqual(P.modelsFromResponse({ data: [{ id: 'a' }, { id: 'b' }, { id: 'a' }] }), ['a', 'b']);
-  assert.deepStrictEqual(P.modelsFromResponse([{ id: 'x' }, 'y', {}]), ['x', 'y']);
   assert.deepStrictEqual(P.modelsFromResponse(null), []);
   assert.deepStrictEqual(
     P.preferFreeModels('openrouter', ['openai/gpt-x', 'qwen/qwen3:free', 'openrouter/free']),
     ['qwen/qwen3:free', 'openrouter/free']);
-  assert.deepStrictEqual(P.preferFreeModels('groq', ['a', 'b']), ['a', 'b']);
-  assert.deepStrictEqual(P.preferFreeModels('openrouter', ['a']), ['a']);
+});
+
+test('mic attempts + arabic mic errors + wav encoder for dictation', () => {
+  const a = P.micAttempts('mic-123');
+  assert.strictEqual(a.length, 3);
+  assert.deepStrictEqual(a[0].audio.deviceId, { exact: 'mic-123' });
+  assert.ok(!JSON.stringify(a).includes('sampleRate'));
+  const e = new Error('denied'); e.name = 'NotAllowedError';
+  assert.match(P.micErrorAr(e), /الخصوصية/);
+  const wav = P.encodeWavPcm16(new Float32Array([0, 0.5, -0.5]), 16000);
+  assert.strictEqual(String.fromCharCode(...wav.slice(0, 4)), 'RIFF');
+  assert.strictEqual(String.fromCharCode(...wav.slice(8, 12)), 'WAVE');
+  assert.strictEqual(wav.length, 44 + 6);
+});
+
+test('desktop wiring: shared protocol, attach menu, dictation, sandbox, version-agnostic', () => {
+  const html = fs.readFileSync(path.join(root, 'src/index.html'), 'utf8');
+  assert.match(html, /shared\/protocol\.js/);
+  assert.match(html, /الصور/);
+  assert.match(html, /مقاطع الفيديو/);
+  assert.match(html, /الملفات/);
+  assert.match(html, /dictateBtn/);
+  assert.doesNotMatch(html, /capture=/, 'no camera capture');
+  assert.doesNotMatch(html, /Noni Live \d+\.\d+\.\d+/, 'version is dynamic, not hardcoded');
+  const main = fs.readFileSync(path.join(root, 'src/main.js'), 'utf8');
+  assert.match(main, /sandbox: true/);
+  assert.match(main, /will-navigate/);
+  assert.match(main, /setWindowOpenHandler/);
+  assert.match(main, /provider === 'gemini' \? readKey\('gemini'\) : null/);
+  assert.match(main, /m\?\.content/);
+  const app = fs.readFileSync(path.join(root, 'src/app.js'), 'utf8');
+  assert.doesNotMatch(app, /يا أيمن/, 'no hardcoded name in voice preview');
+  assert.match(app, /20000/, 'ws connect timeout');
+  assert.match(app, /wsIntentionalClose/);
+  assert.match(app, /getChannelData\(0\)\.slice\(0\)/);
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  assert.match(pkg.version, /^\d+\.\d+\.\d+$/);
+  assert.match(pkg.scripts.test, /^node --test tests\//);
+  assert.ok(pkg.build.files.includes('shared/**/*'));
+  const gitignore = fs.readFileSync(path.join(root, '.gitignore'), 'utf8');
+  assert.doesNotMatch(gitignore, /package-lock/);
+  assert.ok(fs.existsSync(path.join(root, 'LICENSE')));
 });

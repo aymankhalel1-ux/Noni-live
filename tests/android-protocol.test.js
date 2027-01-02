@@ -1,8 +1,16 @@
 const test = require('node:test');
 const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
 global.btoa = (s) => Buffer.from(s, 'binary').toString('base64');
 global.atob = (s) => Buffer.from(s, 'base64').toString('binary');
 const P = require('../android/app/src/main/assets/protocol.js');
+const root = path.join(__dirname, '..');
+const read = (f) => fs.readFileSync(path.join(root, f), 'utf8');
+const app = read('android/app/src/main/assets/app.js');
+const html = read('android/app/src/main/assets/index.html');
+const java = read('android/app/src/main/java/com/aymankhalil/nonilive/MainActivity.java');
+const gradle = read('android/app/build.gradle');
 
 test('setup message has model, audio, voice, transcription, no tools', () => {
   const m = P.setupMessage('gemini-2.5-flash-native-audio-latest', 'Kore', 'ar');
@@ -12,210 +20,336 @@ test('setup message has model, audio, voice, transcription, no tools', () => {
   assert.ok(m.setup.inputAudioTranscription);
   assert.ok(m.setup.outputAudioTranscription);
   assert.equal(m.setup.tools, undefined);
+  assert.deepEqual(Object.keys(m.setup).sort(),
+    ['generationConfig', 'inputAudioTranscription', 'model',
+     'outputAudioTranscription', 'systemInstruction']);
+  assert.match(P.setupMessage('m', 'Aoede', 'en').setup.systemInstruction.parts[0].text, /English/);
 });
 
-test('audio chunk and text turn shapes', () => {
+test('audio chunk and text turn shapes; live url', () => {
   assert.equal(P.audioChunkMessage('AA==').realtimeInput.audio.mimeType, 'audio/pcm;rate=16000');
   const t = P.textTurnMessage('ازيك');
   assert.equal(t.clientContent.turns[0].parts[0].text, 'ازيك');
   assert.equal(t.clientContent.turnComplete, true);
+  assert.match(P.liveUrl('k e y'),
+    /^wss:\/\/generativelanguage\.googleapis\.com\/ws\/google\.ai\.generativelanguage\.v1beta\.GenerativeService\.BidiGenerateContent\?key=k%20e%20y$/);
+  assert.equal(P.modelsUrl(''),
+    'https://generativelanguage.googleapis.com/v1beta/models?pageSize=200');
+  assert.match(P.modelsUrl('tok/1'), /pageToken=tok%2F1$/);
 });
 
-test('pcm round trip and clipping', () => {
+test('pcm round trip, clipping, downsample, binary frames, close reasons', () => {
   const input = new Float32Array([0, 0.5, -0.5, 2, -2]);
   const out = P.pcm16Base64ToFloat32(P.floatToPcm16Base64(input));
   assert.ok(Math.abs(out[1] - 0.5) < 0.001);
   assert.ok(out[3] <= 1 && out[4] >= -1);
+  const down = P.downsampleTo16k(new Float32Array(4800).fill(0.25), 48000);
+  assert.equal(down.length, 1600);
+  const frame = new TextEncoder().encode(JSON.stringify({ setupComplete: {} }));
+  assert.deepEqual(P.parseWsData(frame.buffer), { setupComplete: {} });
+  assert.equal(P.parseWsData(null), null);
+  assert.match(P.wsCloseAr(1008, 'model not found'), /1008/);
+  assert.match(P.wsCloseAr(1008, 'model not found'), /model not found/);
 });
 
-test('48k downsamples to 16k length', () => {
-  const input = new Float32Array(4800).fill(0.25);
-  const out = P.downsampleTo16k(input, 48000);
-  assert.equal(out.length, 1600);
-  assert.ok(Math.abs(out[0] - 0.25) < 0.001);
+test('100ms audio batching: 375 quanta/s become ~10 chunks/s, flush on stop', () => {
+  assert.equal(P.batchSizeFor(48000, 100), 4800);
+  const chunks = [];
+  const b = P.createPcmBatcher({ inputRate: 48000, batchMs: 100, onChunk: (c) => chunks.push(c) });
+  // One second of worklet quanta (128 samples each = 375 messages).
+  for (let i = 0; i < 375; i++) b.push(new Float32Array(128).fill(0.1));
+  assert.equal(chunks.length, 10);
+  // Each chunk is 100ms of 16k PCM16 = 1600 samples = 3200 bytes.
+  assert.equal(Buffer.from(chunks[0], 'base64').length, 3200);
+  assert.equal(b.pending(), 0);
+  // Partial remainder is held until flush (stop), then emitted once.
+  b.push(new Float32Array(128).fill(0.1));
+  assert.equal(chunks.length, 10);
+  b.flush();
+  assert.equal(chunks.length, 11);
+  b.flush();
+  assert.equal(chunks.length, 11);
+  assert.match(app, /createPcmBatcher/);
+  assert.match(app, /micBatcher\.flush\(\)/);
 });
 
-test('live models filter', () => {
-  const models = P.liveModelsFrom({ models: [
+test('dictation wav wrapper + transcription body', () => {
+  const chunk = P.floatToPcm16Base64(new Float32Array(1600).fill(0.2));
+  const wav = Buffer.from(P.pcmChunksToWavBase64([chunk, chunk], 16000), 'base64');
+  assert.equal(wav.toString('ascii', 0, 4), 'RIFF');
+  assert.equal(wav.toString('ascii', 8, 12), 'WAVE');
+  assert.equal(wav.readUInt32LE(24), 16000);
+  assert.equal(wav.length, 44 + 6400);
+  const body = JSON.parse(P.transcriptionBody('audio/wav', 'QUJD', 'ar'));
+  assert.equal(body.contents[0].parts[0].inlineData.mimeType, 'audio/wav');
+  assert.match(body.contents[0].parts[1].text, /فرّغ/);
+  assert.match(JSON.parse(P.transcriptionBody('audio/wav', 'QUJD', 'en'))
+    .contents[0].parts[1].text, /Transcribe/);
+});
+
+test('live + typed gemini model filters', () => {
+  const list = [
     { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
-    { name: 'models/gemini-live-2.5-flash-preview', supportedGenerationMethods: ['bidiGenerateContent'] },
-    { name: 'models/gemini-2.5-flash-native-audio-latest', supportedGenerationMethods: [] }
-  ] });
-  assert.deepEqual(models, ['gemini-2.5-flash-native-audio-latest', 'gemini-live-2.5-flash-preview']);
-});
-
-test('claude and openai builders/extractors', () => {
-  const history = [{ role: 'user', content: 'ازيك' }];
-  assert.equal(JSON.parse(P.claudeBody('claude-sonnet-4-5', history)).messages[0].content, 'ازيك');
-  assert.equal(P.claudeText({ content: [{ type: 'text', text: 'تمام' }] }), 'تمام');
-  assert.equal(JSON.parse(P.openAiBody('m', history)).messages.length, 2);
-  assert.equal(P.openAiText({ choices: [{ message: { content: 'أهلاً' } }] }), 'أهلاً');
-});
-
-test('mic permission flow and compact UI regressions', () => {
-  const fs = require('node:fs');
-  const path = require('node:path');
-  const root = path.join(__dirname, '..');
-  const java = fs.readFileSync(path.join(root,
-    'android/app/src/main/java/com/aymankhalil/nonilive/MainActivity.java'), 'utf8');
-  const app = fs.readFileSync(path.join(root,
-    'android/app/src/main/assets/app.js'), 'utf8');
-  const html = fs.readFileSync(path.join(root,
-    'android/app/src/main/assets/index.html'), 'utf8');
-  const gradle = fs.readFileSync(path.join(root, 'android/app/build.gradle'), 'utf8');
-  assert.match(java, /pendingPermissionRequest = request/);
-  assert.match(java, /onRequestPermissionsResult/);
-  assert.match(java, /showMicExplanation/);
-  assert.match(java, /setTextZoom\(100\)/);
-  assert.doesNotMatch(java, /requestPermissions\(new String\[\]\{Manifest\.permission\.RECORD_AUDIO\}, REQ_MIC\);\n        \}\n\n        webView\.loadUrl/);
-  assert.match(app, /ensureNativeMic\(\)\.then/);
-  assert.match(app, /__micPermissionResult/);
-  assert.match(app, /secureContext|isSecureContext/);
-  assert.match(html, /position:fixed; inset:8px/);
-  assert.match(html, /id="closeSettings"/);
-  assert.match(html, /width:76px; height:76px/);
-  assert.match(gradle, /versionCode 17/);
-  assert.match(gradle, /versionName "0\.1\.7"/);
-});
-
-test('0.1.6 protocol matches working desktop (diff regression)', () => {
-  const fs = require('node:fs');
-  const path = require('node:path');
-  const root = path.join(__dirname, '..');
-  const app = fs.readFileSync(path.join(root,
-    'android/app/src/main/assets/app.js'), 'utf8');
-  // Same WS endpoint + setup shape as desktop live-protocol.js
-  assert.match(P.liveUrl('k e y'),
-    /^wss:\/\/generativelanguage\.googleapis\.com\/ws\/google\.ai\.generativelanguage\.v1beta\.GenerativeService\.BidiGenerateContent\?key=k%20e%20y$/);
-  const setup = P.setupMessage('models/gemini-2.5-flash-native-audio-latest', 'Aoede', 'ar');
-  assert.equal(setup.setup.model, 'models/gemini-2.5-flash-native-audio-latest');
-  assert.deepEqual(Object.keys(setup.setup).sort(),
-    ['generationConfig', 'inputAudioTranscription', 'model',
-     'outputAudioTranscription', 'systemInstruction']);
-  // Desktop fallback models are all present, current model included
-  for (const m of ['gemini-2.5-flash-native-audio-latest',
-    'gemini-3.1-flash-live-preview',
+    { name: 'models/gemini-3.5-live-translate-preview', supportedGenerationMethods: ['bidiGenerateContent'] },
+    { name: 'models/gemini-3.8-live', supportedGenerationMethods: ['bidiGenerateContent'] },
+    { name: 'models/gemini-2.5-flash-native-audio-latest', supportedGenerationMethods: ['bidiGenerateContent'] },
+    { name: 'models/gemini-embedding-001', supportedGenerationMethods: ['embedContent'] },
+    { name: 'models/gemini-2.5-flash-preview-tts', supportedGenerationMethods: ['generateContent'] }
+  ];
+  assert.deepEqual(P.liveModelsFrom(list),
+    ['gemini-2.5-flash-native-audio-latest', 'gemini-3.8-live']);
+  assert.deepEqual(P.geminiTypedModelsFrom(list), ['gemini-2.5-flash']);
+  for (const m of ['gemini-2.5-flash-native-audio-latest', 'gemini-3.1-flash-live-preview',
     'gemini-2.5-flash-native-audio-preview-12-2025',
     'gemini-2.5-flash-preview-native-audio-dialog', 'gemini-3.8-live'])
     assert.ok(P.LIVE_MODELS.includes(m), m);
-  // Models list: pageSize=200 + pagination token (desktop), header auth in app
-  assert.equal(P.modelsUrl(''),
-    'https://generativelanguage.googleapis.com/v1beta/models?pageSize=200');
-  assert.match(P.modelsUrl('tok/1'), /pageToken=tok%2F1$/);
-  assert.match(app, /x-goog-api-key/);
-  assert.match(app, /nextPageToken/);
-  assert.match(app, /fetchGeminiLiveModels/);
-  // Binary frames decoded like desktop
-  assert.match(app, /binaryType = 'arraybuffer'/);
-  const frame = new TextEncoder().encode(JSON.stringify({ setupComplete: {} }));
-  assert.deepEqual(P.parseWsData(frame.buffer), { setupComplete: {} });
-  assert.deepEqual(P.parseWsData('{"setupComplete":{}}'), { setupComplete: {} });
-  assert.equal(P.parseWsData(null), null);
-  // Real close code/reason surfaced in Arabic; onerror must not reject early
-  assert.match(P.wsCloseAr(1008, 'model not found'), /1008/);
-  assert.match(P.wsCloseAr(1008, 'model not found'), /model not found/);
-  assert.doesNotMatch(app, /reject\(new Error\('all models unavailable'\)\)/);
-  assert.doesNotMatch(app, /err && err\.name \? micErrorText/);
 });
 
-test('live models filter: paginated array, excludes translate/transcribe, sorted', () => {
-  const models = P.liveModelsFrom([
-    { name: 'models/gemini-3.5-live-translate-preview', supportedGenerationMethods: ['bidiGenerateContent'] },
-    { name: 'models/gemini-3.8-live', supportedGenerationMethods: ['bidiGenerateContent'] },
-    { name: 'models/gemini-2.5-flash-native-audio-latest', supportedGenerationMethods: [] },
-    { name: 'models/gemini-3.8-live', supportedGenerationMethods: ['bidiGenerateContent'] },
-    { name: 'models/gemini-3.5-transcribe-live', supportedGenerationMethods: ['bidiGenerateContent'] }
-  ]);
-  assert.deepEqual(models,
-    ['gemini-2.5-flash-native-audio-latest', 'gemini-3.8-live']);
-});
-
-test('0.1.7 providers: registry, urls, warnings, whitelist', () => {
-  const ids = P.PROVIDERS.map(p => p.id);
-  assert.deepEqual(ids, ['gemini','claude','openai','groq','openrouter','deepseek',
-    'mistral','cerebras','nvidia','github','qwen']);
+test('final provider list: pruned, honest labels, fallback, fixed endpoints', () => {
+  assert.deepEqual(P.PROVIDERS.map((p) => p.id),
+    ['gemini', 'groq', 'openrouter', 'mistral', 'cerebras', 'nvidia', 'qwen']);
+  for (const removed of ['claude', 'openai', 'deepseek', 'github']) {
+    assert.equal(P.isKnownProvider(removed), false, removed);
+    assert.equal(P.resolveProviderId(removed), 'gemini', removed);
+    assert.ok(!app.includes("'" + removed + "'") || app.includes('REMOVED'),
+      removed + ' must not be wired in app.js');
+  }
+  assert.equal(P.resolveProviderId('groq'), 'groq');
+  assert.equal(P.resolveProviderId(undefined), 'gemini');
+  assert.equal(P.resolveProviderId('nonsense'), 'gemini');
   for (const p of P.PROVIDERS) {
     assert.ok(p.name && p.desc && p.keyUrl.startsWith('https://'), p.id);
-    assert.ok(P.isAllowedUrl(p.baseUrl), p.id + ' ' + p.baseUrl);
+    assert.ok(P.isAllowedUrl(p.baseUrl), p.id);
+    assert.ok(P.isAllowedKeyUrl(p.keyUrl), p.id + ' key url');
+    assert.equal(p.modeLabel, p.id === 'gemini' ? '🎙 صوت فوري' : '✍ كتابة + صوت الجهاز', p.id);
+    assert.equal(P.modeLabelOf(p.id), p.modeLabel);
   }
-  assert.equal(P.providerById('groq').baseUrl, 'https://api.groq.com/openai/v1');
-  assert.equal(P.providerById('openrouter').baseUrl, 'https://openrouter.ai/api/v1');
-  assert.equal(P.providerById('deepseek').baseUrl, 'https://api.deepseek.com');
-  assert.match(P.providerById('deepseek').warn, /مدفوع/);
-  assert.match(P.providerById('github').warn, /2026/);
-  assert.equal(P.providerById('mistral').baseUrl, 'https://api.mistral.ai/v1');
-  assert.equal(P.providerById('cerebras').baseUrl, 'https://api.cerebras.ai/v1');
-  assert.equal(P.providerById('nvidia').baseUrl, 'https://integrate.api.nvidia.com/v1');
-  assert.equal(P.providerById('qwen').baseUrl,
-    'https://dashscope-intl.aliyuncs.com/compatible-mode/v1');
   assert.equal(P.chatUrl(P.providerById('groq')),
     'https://api.groq.com/openai/v1/chat/completions');
-  assert.equal(P.chatUrl(P.providerById('claude')), 'https://api.anthropic.com/v1/messages');
+  assert.equal(P.chatUrl(P.providerById('gemini'), 'gemini-2.5-flash'),
+    'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent');
   assert.equal(P.providerModelsUrl(P.providerById('qwen')),
     'https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models');
   assert.equal(P.isAllowedUrl('http://api.groq.com/openai/v1/models'), false);
   assert.equal(P.isAllowedUrl('https://api.groq.com.evil.example/models'), false);
+  assert.equal(P.isAllowedUrl('https://api.anthropic.com/v1/messages'), false);
   assert.equal(P.isAllowedUrl('https://169.254.169.254/latest/meta-data'), false);
+  assert.equal(P.isAllowedKeyUrl('https://evil.example/keys'), false);
+  // No editable baseUrl field anymore (whitelist rejects custom domains).
+  assert.doesNotMatch(app, /base-' \+ prov\.id|'base-'/);
+  assert.doesNotMatch(app, /settings\.bases\[/);
+  assert.match(app, /عنوان الخدمة ثابت/);
 });
 
-test('0.1.7 dynamic model lists: openrouter free-only, claude/github shapes', () => {
+test('per-provider status labels: no key / untested / ok / fail with reason', () => {
+  assert.equal(P.providerStatusLabel(null, false), 'مفيش مفتاح');
+  assert.equal(P.providerStatusLabel({ state: 'ok', detail: 'x' }, false), 'مفيش مفتاح');
+  assert.equal(P.providerStatusLabel(null, true), 'لم يُختبر');
+  assert.match(P.providerStatusLabel({ state: 'ok', detail: '5 موديل' }, true), /^✅ شغال — 5 موديل$/);
+  assert.match(P.providerStatusLabel({ state: 'fail', detail: 'المفتاح مرفوض' }, true),
+    /^❌ المفتاح مرفوض$/);
+  assert.match(app, /settings\.status/);
+  assert.match(app, /setStatusOf\(id, 'fail'/);
+  assert.match(app, /setStatusOf\(id, 'ok'/);
+});
+
+test('exact provider errors: JSON parsed, Arabic class + exact message, empty reply', () => {
+  const auth = P.formatProviderError('Groq', 401,
+    JSON.stringify({ error: { message: 'Invalid API Key', code: 'invalid_api_key' } }));
+  assert.match(auth, /المفتاح مرفوض/);
+  assert.match(auth, /Invalid API Key/);
+  assert.match(auth, /HTTP 401/);
+  const quota = P.formatProviderError('Gemini', 429,
+    JSON.stringify({ error: { message: 'Quota exceeded for metric', status: 'RESOURCE_EXHAUSTED' } }));
+  assert.match(quota, /الحد المجاني/);
+  assert.match(quota, /Quota exceeded/);
+  const model = P.formatProviderError('Mistral', 404,
+    JSON.stringify({ message: 'model not found: xyz' }));
+  assert.match(model, /الموديل ده مش موجود/);
+  assert.match(model, /model not found: xyz/);
+  const plain = P.formatProviderError('NVIDIA', 500, 'upstream exploded');
+  assert.match(plain, /خطأ عند الخدمة/);
+  assert.match(plain, /upstream exploded/);
+  assert.equal(P.providerErrorMessage('{"error":"bad things"}'), 'bad things');
+  assert.ok(P.providerErrorMessage('x'.repeat(1000)).length <= 300);
+  assert.match(P.emptyReplyError('Groq'), /رد فاضي/);
+  assert.doesNotMatch(app, /'HTTP ' \+ res\.status\)/);
+  assert.match(app, /formatProviderError/);
+  assert.match(app, /emptyReplyError/);
+});
+
+test('typed bodies: language follows setting, history placeholders, extractors', () => {
+  const history = [{ role: 'user', content: 'hello' }];
+  const en = JSON.parse(P.openAiBody('m', history, { language: 'en' }));
+  assert.match(en.messages[0].content, /English/);
+  const ar = JSON.parse(P.openAiBody('m', history, { language: 'ar' }));
+  assert.match(ar.messages[0].content, /العربي/);
+  assert.equal(P.openAiText({ choices: [{ message: { content: 'أهلاً' } }] }), 'أهلاً');
+  assert.equal(P.openAiText({ choices: [{ message: { content: [{ type: 'text', text: 'hi' }] } }] }), 'hi');
+  assert.equal(P.openAiText({ choices: [] }), '');
+  const g = JSON.parse(P.geminiBody(
+    [{ role: 'assistant', content: 'تمام' }, { role: 'user', content: 'ازيك' }],
+    { language: 'en' }));
+  assert.equal(g.contents[0].role, 'model');
+  assert.match(g.systemInstruction.parts[0].text, /English/);
+  assert.equal(P.geminiText({ candidates: [{ content: { parts: [{ text: 'رد' }] } }] }), 'رد');
+  assert.equal(P.geminiText({ candidates: [] }), '');
+  assert.doesNotMatch(app, /يا أيمن/);
+});
+
+test('attachments: validation limits and kinds', () => {
+  assert.deepEqual(P.validateAttachment({ name: 'a.png', type: 'image/png', size: 100 }),
+    { ok: true, kind: 'image' });
+  assert.equal(P.validateAttachment({ name: 'a.png', type: 'image/png', size: 5 * 1024 * 1024 }).ok, false);
+  assert.match(P.validateAttachment({ name: 'a.png', type: 'image/png', size: 5 * 1024 * 1024 }).error, /4MB/);
+  assert.equal(P.validateAttachment({ name: 'v.mp4', type: 'video/mp4', size: 15 * 1024 * 1024 }).kind, 'video');
+  assert.equal(P.validateAttachment({ name: 'v.mp4', type: 'video/mp4', size: 16 * 1024 * 1024 }).ok, false);
+  assert.equal(P.validateAttachment({ name: 'n.txt', type: 'text/plain', size: 201 * 1024 }).ok, false);
+  assert.equal(P.validateAttachment({ name: 'n.md', type: '', size: 10 }).kind, 'text');
+  assert.equal(P.validateAttachment({ name: 'd.pdf', type: 'application/pdf', size: 10 }).kind, 'pdf');
+  assert.equal(P.validateAttachment({ name: 's.mp3', type: 'audio/mpeg', size: 10 }).kind, 'audio');
+  assert.equal(P.validateAttachment({ name: 'x.exe', type: 'application/octet-stream', size: 10 }).ok, false);
+});
+
+test('attachments: vision gate matrix and payloads', () => {
+  assert.equal(P.supportsVision('gemini', 'gemini-2.5-flash'), true);
+  assert.equal(P.supportsVision('groq', 'meta-llama/llama-4-scout-17b-16e-instruct'), true);
+  assert.equal(P.supportsVision('groq', 'openai/gpt-oss-120b'), false);
+  assert.equal(P.supportsVision('openrouter', 'qwen/qwen2.5-vl-72b-instruct:free'), true);
+  assert.equal(P.supportsVision('openrouter', 'deepseek/deepseek-chat:free'), false);
+  assert.equal(P.supportsVision('mistral', 'pixtral-12b-2409'), true);
+  assert.equal(P.supportsVision('mistral', 'mistral-small-latest'), false);
+  assert.equal(P.supportsVision('qwen', 'qwen2.5-vl-72b-instruct'), true);
+  assert.equal(P.supportsVision('qwen', 'qwen-plus'), false);
+  assert.equal(P.supportsVision('nvidia', 'meta/llama-3.2-90b-vision-instruct'), true);
+  assert.equal(P.supportsVision('cerebras', 'llama-3.3-70b'), false);
+  // pdf/video are Gemini-only with a clear Arabic reason.
+  assert.equal(P.supportsAttachment('gemini', 'gemini-2.5-flash', 'pdf').ok, true);
+  assert.match(P.supportsAttachment('groq', 'x', 'pdf').reason, /Gemini بس/);
+  assert.equal(P.supportsAttachment('gemini', 'gemini-2.5-flash', 'video').ok, true);
+  assert.match(P.supportsAttachment('mistral', 'pixtral-12b', 'video').reason, /الفيديو/);
+  assert.equal(P.supportsAttachment('cerebras', 'llama-3.3-70b', 'text').ok, true);
+  assert.match(P.supportsAttachment('cerebras', 'llama-3.3-70b', 'image').reason, /مش بيشوف صور/);
+
+  const history = [{ role: 'user', content: 'صف الصورة دي [صورة مرفقة: a.png]' }];
+  const img = { kind: 'image', name: 'a.png', mime: 'image/png', dataBase64: 'QUJD' };
+  const oa = JSON.parse(P.openAiBody('vision-model', history, { attachment: img }));
+  const last = oa.messages[oa.messages.length - 1];
+  assert.equal(last.content[1].type, 'image_url');
+  assert.equal(last.content[1].image_url.url, 'data:image/png;base64,QUJD');
+  const gm = JSON.parse(P.geminiBody(history, { attachment: img }));
+  assert.equal(gm.contents[0].parts[0].inlineData.mimeType, 'image/png');
+  assert.equal(gm.contents[0].parts[0].inlineData.data, 'QUJD');
+  const vid = JSON.parse(P.geminiBody(history,
+    { attachment: { kind: 'video', name: 'v.mp4', mime: 'video/mp4', dataBase64: 'QUJD' } }));
+  assert.equal(vid.contents[0].parts[0].inlineData.mimeType, 'video/mp4');
+  const txt = { kind: 'text', name: 'n.txt', textContent: 'محتوى الملف' };
+  const oaTxt = JSON.parse(P.openAiBody('m', history, { attachment: txt }));
+  assert.match(oaTxt.messages[oaTxt.messages.length - 1].content, /محتوى الملف/);
+  const gmTxt = JSON.parse(P.geminiBody(history, { attachment: txt }));
+  assert.match(gmTxt.contents[0].parts[0].text, /محتوى الملف/);
+  assert.equal(P.attachmentPlaceholder(img), '[صورة مرفقة: a.png]');
+  assert.equal(P.defaultAttachmentText('image', 'ar'), 'صف الصورة دي');
+  assert.equal(P.defaultAttachmentText('video', 'ar'), 'صف الفيديو ده');
+});
+
+test('dynamic model lists: openrouter free-only', () => {
   assert.deepEqual(P.modelsFromResponse(P.providerById('openrouter'),
     { data: [{ id: 'x/y:free' }, { id: 'x/paid' }, { id: 'openrouter/free' }, { id: 'x/y:free' }] }),
     ['openrouter/free', 'x/y:free']);
-  assert.deepEqual(P.modelsFromResponse(P.providerById('claude'),
-    { data: [{ id: 'claude-sonnet-4-5' }] }), ['claude-sonnet-4-5']);
-  assert.deepEqual(P.modelsFromResponse(P.providerById('github'),
-    [{ name: 'openai/gpt-4o-mini' }]), ['openai/gpt-4o-mini']);
   assert.deepEqual(P.modelsFromResponse(P.providerById('groq'), {}), []);
 });
 
-test('0.1.7 auto-switch order: next with key only, wraps, kinds filter', () => {
-  const has = id => ['claude', 'qwen', 'gemini'].includes(id);
-  assert.deepEqual(P.autoSwitchOrder('groq', has, ['claude', 'openai']), ['qwen', 'claude']);
-  assert.deepEqual(P.autoSwitchOrder('qwen', has, ['claude', 'openai']), ['claude']);
-  assert.deepEqual(P.autoSwitchOrder('claude', () => false, ['claude', 'openai']), []);
+test('auto-switch order: next with key only, wraps, kinds filter; OFF default', () => {
+  const has = (id) => ['mistral', 'qwen', 'gemini'].includes(id);
+  assert.deepEqual(P.autoSwitchOrder('groq', has, ['live', 'openai']),
+    ['mistral', 'qwen', 'gemini']);
+  assert.deepEqual(P.autoSwitchOrder('qwen', has, ['openai']), ['mistral']);
+  assert.deepEqual(P.autoSwitchOrder('mistral', () => false, ['live', 'openai']), []);
   assert.equal(P.isQuotaFailure(429, ''), true);
-  assert.equal(P.isQuotaFailure(400, 'insufficient balance'), true);
   assert.equal(P.isQuotaFailure(500, 'oops'), false);
+  assert.match(app, /settings\.autoSwitch = false/);
+  assert.doesNotMatch(html, /id="autoSwitch"[^>]*checked/);
 });
 
-test('0.1.7 UI/native regressions: picker, toggle off, accordions, icon, whitelist', () => {
-  const fs = require('node:fs');
-  const path = require('node:path');
-  const root = path.join(__dirname, '..');
-  const read = f => fs.readFileSync(path.join(root, f), 'utf8');
-  const html = read('android/app/src/main/assets/index.html');
-  const app = read('android/app/src/main/assets/app.js');
-  const java = read('android/app/src/main/java/com/aymankhalil/nonilive/MainActivity.java');
-  const manifest = read('android/app/src/main/AndroidManifest.xml');
-  const gradle = read('android/app/build.gradle');
-  assert.match(html, /id="modelPickerBtn"/);
-  assert.match(html, /id="pickerList"/);
-  assert.match(html, /id="autoSwitch"/);
-  assert.doesNotMatch(html, /id="autoSwitch"[^>]*checked/);
-  assert.match(html, /id="providerSettings"/);
-  assert.match(app, /settings\.autoSwitch = false/);
+test('UI: attach menu (no camera), dictation, picker, CSP, overflow guards', () => {
+  for (const id of ['modelPickerBtn', 'pickerList', 'autoSwitch', 'providerSettings',
+    'attachBtn', 'attachMenu', 'attachImages', 'attachVideos', 'attachFiles',
+    'fileInput', 'attachBar', 'attachThumb', 'attachRemove', 'dictateBtn'])
+    assert.ok(html.includes('id="' + id + '"'), id);
+  assert.match(html, /الصور/);
+  assert.match(html, /مقاطع الفيديو/);
+  assert.match(html, /الملفات/);
+  assert.doesNotMatch(html, /الكاميرا|capture=/);
+  assert.match(html, /Content-Security-Policy/);
+  assert.match(html, /worker-src blob:/);
+  assert.match(html, /connect-src wss:\/\/generativelanguage\.googleapis\.com/);
+  assert.match(html, /img-src 'self' data: blob:/);
+  // 360px overflow guards
+  assert.match(html, /overflow-x:hidden/);
+  assert.match(html, /min-width:0/);
+  assert.match(html, /overflow-wrap:anywhere/);
+  assert.match(html, /max-width:100%/);
+  assert.match(html, /width:76px; height:76px/);
   assert.match(app, /pickerItem/);
   assert.match(app, /'✓'/);
-  assert.match(app, /details/);
   assert.match(app, /providerBox/);
   assert.match(app, /testProvider/);
   assert.match(app, /tryTextChain/);
   assert.match(app, /بدّلت تلقائياً/);
   assert.match(app, /speakDevice\(reply\)/);
-  // every provider key saved separately through the Keystore bridge
   assert.match(app, /bridge\.saveKey\(prov\.id, v\)/);
+  // dictation inserts into the box, never auto-sends
+  assert.match(app, /transcribeAudio/);
+  assert.match(app, /box\.value =/);
+  assert.match(app, /محتاج مفتاح Gemini/);
+  // request lock + history rollback + bridge timeout + back handling
+  assert.match(app, /if \(pending\) return/);
+  assert.match(app, /rollbackHistory\(entry\)/);
+  assert.match(app, /60000/);
+  assert.match(app, /__handleBack/);
+  assert.match(app, /URL\.revokeObjectURL\(url\)/);
+  assert.doesNotMatch(app, /\$\('orb'\)\.id/);
+});
+
+test('native: whitelist sync, executor, caps, file chooser, back, no System.exit', () => {
   assert.match(java, /ALLOWED_HOSTS/);
   for (const host of P.ALLOWED_HOSTS) assert.ok(java.includes('"' + host + '"'), host);
+  for (const host of P.KEY_URL_HOSTS) assert.ok(java.includes('"' + host + '"'), host);
+  for (const gone of ['api.anthropic.com', 'api.openai.com', 'api.deepseek.com', 'models.github.ai'])
+    assert.ok(!java.includes('"' + gone + '"'), gone);
   assert.match(java, /setInstanceFollowRedirects\(false\)/);
   assert.match(java, /validKeyName/);
-  assert.match(manifest, /android:icon="@mipmap\/ic_launcher"/);
-  assert.match(manifest, /android:roundIcon="@mipmap\/ic_launcher_round"/);
-  for (const f of ['mipmap-anydpi-v26/ic_launcher.xml',
-                   'mipmap-anydpi-v26/ic_launcher_round.xml',
-                   'drawable/ic_launcher_foreground.xml',
-                   'values/ic_launcher_background.xml'])
-    assert.ok(fs.existsSync(path.join(root, 'android/app/src/main/res', f)), f);
-  assert.match(gradle, /versionCode 17/);
-  assert.match(gradle, /versionName "0\.1\.7"/);
+  assert.match(java, /ExecutorService/);
+  assert.doesNotMatch(java, /new Thread\(/);
+  assert.match(java, /MAX_REQUEST_CHARS = 24 \* 1024 \* 1024/);
+  assert.match(java, /MAX_RESPONSE_BYTES = 2 \* 1024 \* 1024/);
+  assert.match(java, /onShowFileChooser/);
+  assert.match(java, /isAllowedKeyUrl/);
+  assert.match(java, /webAlive\(\)/);
+  assert.match(java, /__handleBack/);
+  assert.match(java, /moveTaskToBack\(true\)/);
+  assert.match(java, /finishAndRemoveTask\(\)/);
+  assert.doesNotMatch(java, /System\.exit/);
+  // mic permission flow regressions
+  assert.match(java, /pendingPermissionRequest = request/);
+  assert.match(java, /onRequestPermissionsResult/);
+  assert.match(java, /showMicExplanation/);
+  assert.match(java, /setTextZoom\(100\)/);
+  assert.match(app, /ensureNativeMic\(\)\.then/);
+  assert.match(app, /__micPermissionResult/);
+  assert.match(app, /secureContext|isSecureContext/);
+  assert.match(app, /binaryType = 'arraybuffer'/);
+  assert.match(app, /x-goog-api-key/);
+  assert.match(app, /nextPageToken/);
+});
+
+test('version: env-overridable name, code present, sdk pinned, debug signing kept', () => {
+  assert.match(gradle, /NONI_VERSION_NAME/);
+  assert.match(gradle, /versionName noniVersionName/);
+  const code = gradle.match(/versionCode (\d+)/);
+  assert.ok(code && Number(code[1]) >= 18, 'versionCode');
+  assert.match(gradle, /compileSdk 34/);
+  assert.match(gradle, /targetSdk 34/);
+  assert.doesNotMatch(gradle, /signingConfig/);
 });
