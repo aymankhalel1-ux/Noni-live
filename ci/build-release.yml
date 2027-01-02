@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to build and release (for example 0.1.0)"
+        description: "Version to build and release (for example 0.1.8)"
         required: true
-        default: "0.1.0"
+        default: "0.1.8"
         type: string
 
 permissions:
@@ -34,7 +34,7 @@ jobs:
 
       - name: Install dependencies
         shell: bash
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: Run unit tests
         shell: bash
