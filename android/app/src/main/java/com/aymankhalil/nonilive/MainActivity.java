@@ -19,15 +19,15 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+import android.webkit.ValueCallback;
 import android.webkit.WebViewClient;
 
 import androidx.webkit.WebViewAssetLoader;
 
 import org.json.JSONObject;
 
-import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -37,6 +37,8 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -47,21 +49,32 @@ import javax.crypto.spec.GCMParameterSpec;
  * Noni Live Android shell: a WebView served over an https app-assets origin
  * (secure context, so getUserMedia works), a native microphone permission
  * grant, Android-Keystore-encrypted API keys, and a small HTTP bridge so
- * Claude / OpenAI-compatible calls avoid WebView CORS limits.
+ * Gemini REST / OpenAI-compatible calls avoid WebView CORS limits.
  * No command execution anywhere: chat only.
  */
 public class MainActivity extends Activity {
     private static final int REQ_MIC = 42;
     private static final String KEY_ALIAS = "noni-live-keys";
-    // 0.1.7: the HTTP bridge may only call known provider hosts over https.
-    // Keep in sync with ALLOWED_HOSTS in protocol.js.
+    // The HTTP bridge may only call known provider hosts over https (SSRF
+    // whitelist). Keep in sync with ALLOWED_HOSTS in protocol.js.
     private static final Set<String> ALLOWED_HOSTS = new HashSet<>(Arrays.asList(
-            "generativelanguage.googleapis.com", "api.anthropic.com", "api.openai.com",
-            "api.groq.com", "openrouter.ai", "api.deepseek.com", "api.mistral.ai",
-            "api.cerebras.ai", "integrate.api.nvidia.com", "models.github.ai",
-            "dashscope-intl.aliyuncs.com"));
+            "generativelanguage.googleapis.com", "api.groq.com",
+            "openrouter.ai", "api.mistral.ai", "api.cerebras.ai",
+            "integrate.api.nvidia.com", "dashscope-intl.aliyuncs.com"));
+    // "Get a key" pages the bridge may open externally. Sync with KEY_URL_HOSTS.
+    private static final Set<String> KEY_URL_HOSTS = new HashSet<>(Arrays.asList(
+            "aistudio.google.com", "console.groq.com", "openrouter.ai",
+            "console.mistral.ai", "cloud.cerebras.ai", "build.nvidia.com",
+            "bailian.console.alibabacloud.com"));
+    // Request cap fits a 15MB video as base64 (~20MB) plus history; the
+    // response cap is separate and much smaller.
+    private static final int MAX_REQUEST_CHARS = 24 * 1024 * 1024;
+    private static final int MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+    private static final int REQ_FILE = 43;
+    private final ExecutorService httpExecutor = Executors.newFixedThreadPool(4);
     private WebView webView;
     private PermissionRequest pendingPermissionRequest;
+    private ValueCallback<Uri[]> filePathCallback;
     private boolean micDialogShowing = false;
 
     @Override
@@ -94,7 +107,7 @@ public class MainActivity extends Activity {
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 String url = request.getUrl().toString();
                 if (url.startsWith("https://appassets.androidplatform.net/")) return false;
-                openExternal(url);
+                if (isAllowedKeyUrl(url)) openExternal(url);
                 return true;
             }
         });
@@ -129,6 +142,35 @@ public class MainActivity extends Activity {
             public void onPermissionRequestCanceled(PermissionRequest request) {
                 if (pendingPermissionRequest == request) pendingPermissionRequest = null;
             }
+
+            // <input type=file> (attach menu: images / videos / files).
+            @Override
+            public boolean onShowFileChooser(WebView view,
+                                             ValueCallback<Uri[]> callback,
+                                             FileChooserParams params) {
+                if (filePathCallback != null) filePathCallback.onReceiveValue(null);
+                filePathCallback = callback;
+                Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                String[] accept = params.getAcceptTypes();
+                if (accept != null && accept.length == 1 && !accept[0].isEmpty()) {
+                    intent.setType(accept[0]);
+                } else {
+                    intent.setType("*/*");
+                    if (accept != null && accept.length > 1) {
+                        intent.putExtra(Intent.EXTRA_MIME_TYPES, accept);
+                    }
+                }
+                try {
+                    startActivityForResult(
+                            Intent.createChooser(intent, "اختر ملف"), REQ_FILE);
+                } catch (Exception e) {
+                    filePathCallback = null;
+                    callback.onReceiveValue(null);
+                    return false;
+                }
+                return true;
+            }
         });
 
         webView.addJavascriptInterface(new Bridge(), "AndroidBridge");
@@ -139,11 +181,27 @@ public class MainActivity extends Activity {
     }
 
 
+    private boolean webAlive() {
+        return webView != null && !isFinishing() && !isDestroyed();
+    }
+
     private void notifyMicResult(boolean granted) {
-        if (webView != null) {
+        if (webAlive()) {
             webView.evaluateJavascript(
                     "window.__micPermissionResult && window.__micPermissionResult(" + granted + ")", null);
         }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_FILE || filePathCallback == null) return;
+        Uri[] result = null;
+        if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+            result = new Uri[]{data.getData()};
+        }
+        filePathCallback.onReceiveValue(result);
+        filePathCallback = null;
     }
 
     private void showMicExplanation() {
@@ -206,8 +264,37 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        // Back stops nothing silently: the in-app «خروج» button exits.
-        moveTaskToBack(true);
+        // Back closes an open sheet/menu first (JS decides); otherwise the
+        // task goes to background — «خروج» is the explicit exit.
+        if (!webAlive()) {
+            moveTaskToBack(true);
+            return;
+        }
+        webView.evaluateJavascript(
+                "window.__handleBack ? window.__handleBack() : false",
+                value -> {
+                    if (!"true".equals(value)) moveTaskToBack(true);
+                });
+    }
+
+    @Override
+    protected void onDestroy() {
+        httpExecutor.shutdownNow();
+        if (webView != null) {
+            webView.destroy();
+            webView = null;
+        }
+        super.onDestroy();
+    }
+
+    private boolean isAllowedKeyUrl(String url) {
+        try {
+            URL target = new URL(url);
+            return "https".equalsIgnoreCase(target.getProtocol())
+                    && KEY_URL_HOSTS.contains(target.getHost());
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private void openExternal(String url) {
@@ -297,7 +384,8 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void openUrl(String url) {
-            if (url == null || !url.startsWith("https://")) return;
+            // Only known "get a key" pages may be opened externally.
+            if (!isAllowedKeyUrl(url)) return;
             runOnUiThread(() -> openExternal(url));
         }
 
@@ -327,8 +415,11 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void exitApp() {
             runOnUiThread(() -> {
-                finishAndRemoveTask();
-                System.exit(0);
+                if (android.os.Build.VERSION.SDK_INT >= 21) {
+                    finishAndRemoveTask();
+                } else {
+                    finish();
+                }
             });
         }
 
@@ -336,9 +427,13 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void http(final String method, final String url, final String headersJson,
                          final String body, final String callbackId) {
-            new Thread(() -> {
+            httpExecutor.execute(() -> {
                 String result;
                 try {
+                    if (body != null && body.length() > MAX_REQUEST_CHARS) {
+                        throw new IllegalArgumentException(
+                                "request too large: " + body.length() + " chars");
+                    }
                     URL target = new URL(url);
                     if (!"https".equalsIgnoreCase(target.getProtocol())
                             || !ALLOWED_HOSTS.contains(target.getHost())
@@ -364,15 +459,23 @@ public class MainActivity extends Activity {
                     }
                     int status = conn.getResponseCode();
                     InputStream in = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
-                    StringBuilder sb = new StringBuilder();
+                    String responseBody = "";
                     if (in != null) {
-                        try (BufferedReader br = new BufferedReader(
-                                new InputStreamReader(in, StandardCharsets.UTF_8))) {
-                            String line;
-                            while ((line = br.readLine()) != null) sb.append(line);
+                        try (InputStream stream = in) {
+                            ByteArrayOutputStream out = new ByteArrayOutputStream();
+                            byte[] buf = new byte[16384];
+                            int n;
+                            while ((n = stream.read(buf)) != -1) {
+                                if (out.size() + n > MAX_RESPONSE_BYTES) {
+                                    throw new IllegalStateException(
+                                            "response too large (>2MB) from " + target.getHost());
+                                }
+                                out.write(buf, 0, n);
+                            }
+                            responseBody = out.toString(StandardCharsets.UTF_8.name());
                         }
                     }
-                    result = new JSONObject().put("status", status).put("body", sb.toString()).toString();
+                    result = new JSONObject().put("status", status).put("body", responseBody).toString();
                 } catch (Exception e) {
                     try {
                         result = new JSONObject().put("error", String.valueOf(e.getMessage())).toString();
@@ -381,10 +484,14 @@ public class MainActivity extends Activity {
                     }
                 }
                 final String payload = result;
-                runOnUiThread(() -> webView.evaluateJavascript(
-                        "window.__bridgeCallback(" + JSONObject.quote(callbackId) + ","
-                                + JSONObject.quote(payload) + ")", null));
-            }).start();
+                runOnUiThread(() -> {
+                    if (webAlive()) {
+                        webView.evaluateJavascript(
+                                "window.__bridgeCallback(" + JSONObject.quote(callbackId) + ","
+                                        + JSONObject.quote(payload) + ")", null);
+                    }
+                });
+            });
         }
     }
 }

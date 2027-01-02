@@ -1,10 +1,13 @@
-// Pure protocol helpers for Noni Live 0.1.7 (Gemini Live + Claude + OpenAI-compatible providers).
-// Shared by the Android WebView UI and node tests. No execution tools, chat only.
+// Pure protocol helpers for Noni Live (Gemini Live voice + typed/vision REST,
+// plus free-key OpenAI-compatible providers). Shared by the Android WebView UI
+// and node tests; dependency-free, browser + CommonJS. Chat only, no tools.
+//
+// 0.1.8 final provider list (working free-key only): gemini, groq, openrouter
+// (:free), mistral, cerebras, nvidia, qwen. Claude/OpenAI/DeepSeek/GitHub were
+// removed; a saved selection of a removed provider falls back to gemini.
 (function (global) {
   'use strict';
 
-  // Same fallback order as the working desktop app, plus current Live models.
-  // The list discovered from the user's own key is tried before these.
   var LIVE_MODELS = [
     'gemini-2.5-flash-native-audio-latest',
     'gemini-3.8-live',
@@ -13,8 +16,6 @@
     'gemini-2.5-flash-preview-native-audio-dialog'
   ];
 
-  // Desktop lists models with pageSize=200 and x-goog-api-key header.
-  // Android used the default page size, so Live models fell off page 1.
   function modelsUrl(pageToken) {
     var url = 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=200';
     if (pageToken) url += '&pageToken=' + encodeURIComponent(pageToken);
@@ -34,9 +35,7 @@
       (reason ? ' | سبب جوجل: ' + reason : '') + ']';
   }
 
-  // Gemini Live sends binary frames; desktop sets binaryType='arraybuffer'
-  // and decodes. Android parsed ev.data as text, so setupComplete (Blob)
-  // was silently dropped and every model looked unavailable.
+  // Gemini Live sends binary frames; decode ArrayBuffer/views, pass strings.
   function parseWsData(data) {
     var text = null;
     if (typeof data === 'string') text = data;
@@ -51,8 +50,13 @@
       encodeURIComponent(apiKey);
   }
 
+  function systemPrompt(language) {
+    return language === 'en'
+      ? 'You are Noni, a friendly assistant. Reply in simple English, briefly and clearly. Chat only; never claim to run device commands.'
+      : 'انت نوني، مساعدة ودودة. ردي بالعربي المصري البسيط وباختصار ووضوح. دي دردشة بس، ما تنفذيش أوامر على الجهاز.';
+  }
+
   function setupMessage(model, voice, language) {
-    var arabic = language !== 'en';
     return {
       setup: {
         model: 'models/' + String(model || LIVE_MODELS[0]).replace(/^models\//, ''),
@@ -60,13 +64,7 @@
           responseModalities: ['AUDIO'],
           speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice || 'Aoede' } } }
         },
-        systemInstruction: {
-          parts: [{
-            text: arabic
-              ? 'انت نوني، مساعدة صوتية ودودة. اتكلمي بالعربي المصري البسيط، ردود قصيرة وواضحة. دي دردشة بس، ما تنفذيش أوامر على الجهاز.'
-              : 'You are Noni, a friendly voice assistant. Keep replies short and clear. Chat only; never claim to run device commands.'
-          }]
-        },
+        systemInstruction: { parts: [{ text: systemPrompt(language) }] },
         inputAudioTranscription: {},
         outputAudioTranscription: {}
       }
@@ -104,11 +102,22 @@
       bytes[i * 2] = v & 0xff;
       bytes[i * 2 + 1] = (v >> 8) & 0xff;
     }
+    return bytesToBase64(bytes);
+  }
+
+  function bytesToBase64(bytes) {
     var bin = '';
     for (var k = 0; k < bytes.length; k += 8192) {
       bin += String.fromCharCode.apply(null, bytes.subarray(k, k + 8192));
     }
     return btoa(bin);
+  }
+
+  function base64ToBytes(base64) {
+    var bin = atob(base64);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
   }
 
   function pcm16Base64ToFloat32(base64) {
@@ -128,6 +137,63 @@
     return Math.min(1, peak);
   }
 
+  // ---- 100ms audio batching ------------------------------------------------
+  // The worklet fires every 128 samples (~375 msg/s at 48kHz). Accumulate raw
+  // PCM and emit one downsampled 16k chunk per batchMs (default 100ms ->
+  // 10 msg/s), flushing the remainder on stop so the last words are sent.
+  function batchSizeFor(inputRate, batchMs) {
+    return Math.max(1, Math.round(inputRate * (batchMs || 100) / 1000));
+  }
+  function createPcmBatcher(opts) {
+    opts = opts || {};
+    var inputRate = opts.inputRate || 48000;
+    var target = batchSizeFor(inputRate, opts.batchMs || 100);
+    var onChunk = opts.onChunk || function () {};
+    var buf = [];
+    var buffered = 0;
+    function emit(count) {
+      var all = new Float32Array(buffered);
+      var off = 0;
+      buf.forEach(function (c) { all.set(c, off); off += c.length; });
+      var head = all.subarray(0, count);
+      var rest = all.subarray(count);
+      buf = rest.length ? [rest.slice(0)] : [];
+      buffered = rest.length;
+      var down = downsampleTo16k(head, inputRate);
+      if (down.length) onChunk(floatToPcm16Base64(down));
+    }
+    return {
+      push: function (floats) {
+        if (!floats || !floats.length) return;
+        buf.push(floats.slice ? floats.slice(0) : floats);
+        buffered += floats.length;
+        while (buffered >= target) emit(target);
+      },
+      flush: function () { if (buffered) emit(buffered); },
+      reset: function () { buf = []; buffered = 0; },
+      pending: function () { return buffered; },
+      targetSamples: target
+    };
+  }
+
+  // Wrap collected PCM16/16k base64 chunks (dictation) as a WAV for Gemini.
+  function pcmChunksToWavBase64(chunks, sampleRate) {
+    sampleRate = sampleRate || 16000;
+    var parts = (chunks || []).map(base64ToBytes);
+    var dataLen = parts.reduce(function (n, p) { return n + p.length; }, 0);
+    var out = new Uint8Array(44 + dataLen);
+    var dv = new DataView(out.buffer);
+    function str(off, s) { for (var i = 0; i < s.length; i++) out[off + i] = s.charCodeAt(i); }
+    str(0, 'RIFF'); dv.setUint32(4, 36 + dataLen, true); str(8, 'WAVE');
+    str(12, 'fmt '); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true);
+    dv.setUint16(22, 1, true); dv.setUint32(24, sampleRate, true);
+    dv.setUint32(28, sampleRate * 2, true); dv.setUint16(32, 2, true);
+    dv.setUint16(34, 16, true); str(36, 'data'); dv.setUint32(40, dataLen, true);
+    var off = 44;
+    parts.forEach(function (p) { out.set(p, off); off += p.length; });
+    return bytesToBase64(out);
+  }
+
   function liveModelsFrom(listResponse) {
     var models = Array.isArray(listResponse) ? listResponse
       : ((listResponse && listResponse.models) || []);
@@ -137,11 +203,9 @@
       var methods = m.supportedGenerationMethods || [];
       var isLive = /live|native-audio/.test(name) ||
         methods.indexOf('bidiGenerateContent') !== -1;
-      // Translation / transcription / TTS models cannot hold a chat.
       if (!isLive || /translate|transcribe|tts|robotics/.test(name)) return;
       if (found.indexOf(name) === -1) found.push(name);
     });
-    // Preferred known models first, in fallback order; rest as listed.
     return found.sort(function (a, b) {
       var ia = LIVE_MODELS.indexOf(a), ib = LIVE_MODELS.indexOf(b);
       if (ia === -1) ia = 999; if (ib === -1) ib = 999;
@@ -149,133 +213,406 @@
     });
   }
 
-  function claudeBody(model, history) {
-    return JSON.stringify({
-      model: model || 'claude-sonnet-4-5',
-      max_tokens: 1024,
-      system: 'انت نوني، مساعدة ودودة. ردي بالعربي المصري البسيط وباختصار. دردشة بس من غير تنفيذ أوامر.',
-      messages: history.slice(-12)
+  // Typed/vision Gemini models from the same /models list: generateContent,
+  // excluding Live/TTS/embedding/image-only variants.
+  function geminiTypedModelsFrom(listResponse) {
+    var models = Array.isArray(listResponse) ? listResponse
+      : ((listResponse && listResponse.models) || []);
+    var found = [];
+    models.forEach(function (m) {
+      var name = String(m.name || '').replace(/^models\//, '');
+      var methods = m.supportedGenerationMethods || [];
+      if (methods.length && methods.indexOf('generateContent') === -1) return;
+      if (!/^gemini-/.test(name)) return;
+      if (/live|native-audio|tts|embedding|imagen|veo|translate|transcribe|robotics|image-generation/.test(name)) return;
+      if (found.indexOf(name) === -1) found.push(name);
+    });
+    // Flash first (free-tier friendly), then the rest as listed.
+    return found.sort(function (a, b) {
+      var fa = /flash/.test(a) ? 0 : 1, fb = /flash/.test(b) ? 0 : 1;
+      return fa - fb;
     });
   }
 
-  function claudeText(response) {
-    var parts = (response && response.content) || [];
-    return parts.filter(function (p) { return p.type === 'text'; })
-      .map(function (p) { return p.text; }).join('\n').trim();
-  }
-
-  function openAiBody(model, history) {
-    return JSON.stringify({
-      model: model,
-      messages: [{ role: 'system', content: 'انت نوني، مساعدة ودودة. ردي بالعربي المصري البسيط وباختصار.' }]
-        .concat(history.slice(-12))
-    });
-  }
-
-  function openAiText(response) {
-    var choice = response && response.choices && response.choices[0];
-    return (choice && choice.message && choice.message.content || '').trim();
-  }
-
-
-  // ---- 0.1.7 provider registry (DuckDuckGo-style picker) ------------------
-  // kind: live = Gemini realtime voice; claude = Anthropic Messages API;
+  // ---- provider registry (final free-key list) ----------------------------
+  // kind: live = Gemini (realtime voice + typed/vision REST, same key);
   // openai = OpenAI-compatible /chat/completions + /models (Bearer key).
+  // modeLabel is the honest capability label shown everywhere.
   // Manual switching only by default; autoSwitch is OFF unless user turns it on.
+  var MODE_LIVE = '🎙 صوت فوري';
+  var MODE_TYPED = '✍ كتابة + صوت الجهاز';
   var PROVIDERS = [
-    { id:'gemini', name:'Gemini Live', kind:'live', desc:'صوت فوري — تكلم وترد عليك بصوتها على طول',
-      baseUrl:'https://generativelanguage.googleapis.com/v1beta',
-      keyUrl:'https://aistudio.google.com/apikey', defaultModel:LIVE_MODELS[0] },
-    { id:'claude', name:'Claude', kind:'claude', desc:'رد مكتوب ذكي ويتقال بصوت الموبايل',
-      baseUrl:'https://api.anthropic.com/v1',
-      keyUrl:'https://console.anthropic.com/settings/keys', defaultModel:'claude-sonnet-4-5' },
-    { id:'openai', name:'OpenAI', kind:'openai', desc:'GPT — رد مكتوب ويتقال بصوت الموبايل',
-      baseUrl:'https://api.openai.com/v1',
-      keyUrl:'https://platform.openai.com/api-keys', defaultModel:'' },
-    { id:'groq', name:'Groq', kind:'openai', desc:'سريع جداً وموديلات مجانية زي GPT-OSS وQwen',
-      baseUrl:'https://api.groq.com/openai/v1',
-      keyUrl:'https://console.groq.com/keys', defaultModel:'openai/gpt-oss-120b' },
-    { id:'openrouter', name:'OpenRouter', kind:'openai', desc:'موديلات مجانية كتير (:free) من مكان واحد',
-      baseUrl:'https://openrouter.ai/api/v1',
-      keyUrl:'https://openrouter.ai/keys', defaultModel:'openrouter/free' },
-    { id:'deepseek', name:'DeepSeek', kind:'openai', desc:'قوي ورخيص — بس الـAPI مدفوع غالباً بعد رصيد تجريبي',
-      baseUrl:'https://api.deepseek.com',
-      keyUrl:'https://platform.deepseek.com/api_keys', defaultModel:'deepseek-chat',
-      warn:'تنبيه: DeepSeek API مدفوع غالباً بعد الرصيد التجريبي، مش مجاني دائم.' },
-    { id:'mistral', name:'Mistral', kind:'openai', desc:'موديلات أوروبية سريعة، وفيها حد مجاني',
-      baseUrl:'https://api.mistral.ai/v1',
-      keyUrl:'https://console.mistral.ai/api-keys', defaultModel:'mistral-small-latest' },
-    { id:'cerebras', name:'Cerebras', kind:'openai', desc:'سرعة عالية جداً — Llama وQwen وGPT-OSS',
-      baseUrl:'https://api.cerebras.ai/v1',
-      keyUrl:'https://cloud.cerebras.ai/', defaultModel:'llama-3.3-70b' },
-    { id:'nvidia', name:'NVIDIA', kind:'openai', desc:'Llama وQwen وMistral بحد مجاني من NVIDIA',
-      baseUrl:'https://integrate.api.nvidia.com/v1',
-      keyUrl:'https://build.nvidia.com/', defaultModel:'meta/llama-3.3-70b-instruct' },
-    { id:'github', name:'GitHub Models', kind:'openai', desc:'موديلات بمفتاح GitHub — ممكن تكون الخدمة اتقفلت',
-      baseUrl:'https://models.github.ai/inference',
-      keyUrl:'https://github.com/settings/personal-access-tokens', defaultModel:'openai/gpt-4o-mini',
-      warn:'تنبيه: تقارير بتقول GitHub Models اتقفلت 30 يوليو 2026 — اختبار الاتصال هيبين الحقيقة.' },
-    { id:'qwen', name:'Qwen', kind:'openai', desc:'موديلات Qwen من Alibaba، فيها حصة مجانية',
-      baseUrl:'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
-      keyUrl:'https://bailian.console.alibabacloud.com/', defaultModel:'qwen-plus',
-      warn:'المفتاح مرتبط بمنطقة سنغافورة (العنوان الدولي) عشان الحصة المجانية.' }
+    { id: 'gemini', name: 'Gemini', kind: 'live', modeLabel: MODE_LIVE,
+      desc: '🎙 صوت فوري Live — تكلم وترد بصوتها على طول، والكتابة والصور بنفس المفتاح',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      keyUrl: 'https://aistudio.google.com/apikey',
+      defaultModel: LIVE_MODELS[0], defaultTypedModel: 'gemini-2.5-flash' },
+    { id: 'groq', name: 'Groq', kind: 'openai', modeLabel: MODE_TYPED,
+      desc: '✍ كتابة + صوت الجهاز — سريع جداً وموديلات مجانية',
+      baseUrl: 'https://api.groq.com/openai/v1',
+      keyUrl: 'https://console.groq.com/keys', defaultModel: 'openai/gpt-oss-120b' },
+    { id: 'openrouter', name: 'OpenRouter', kind: 'openai', modeLabel: MODE_TYPED,
+      desc: '✍ كتابة + صوت الجهاز — موديلات مجانية كتير (:free) من مكان واحد',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      keyUrl: 'https://openrouter.ai/keys', defaultModel: 'openrouter/free' },
+    { id: 'mistral', name: 'Mistral', kind: 'openai', modeLabel: MODE_TYPED,
+      desc: '✍ كتابة + صوت الجهاز — موديلات أوروبية سريعة بحد مجاني',
+      baseUrl: 'https://api.mistral.ai/v1',
+      keyUrl: 'https://console.mistral.ai/api-keys', defaultModel: 'mistral-small-latest' },
+    { id: 'cerebras', name: 'Cerebras', kind: 'openai', modeLabel: MODE_TYPED,
+      desc: '✍ كتابة + صوت الجهاز — سرعة عالية جداً',
+      baseUrl: 'https://api.cerebras.ai/v1',
+      keyUrl: 'https://cloud.cerebras.ai/', defaultModel: 'llama-3.3-70b' },
+    { id: 'nvidia', name: 'NVIDIA', kind: 'openai', modeLabel: MODE_TYPED,
+      desc: '✍ كتابة + صوت الجهاز — Llama وQwen وMistral بحد مجاني',
+      baseUrl: 'https://integrate.api.nvidia.com/v1',
+      keyUrl: 'https://build.nvidia.com/', defaultModel: 'meta/llama-3.3-70b-instruct' },
+    { id: 'qwen', name: 'Qwen', kind: 'openai', modeLabel: MODE_TYPED,
+      desc: '✍ كتابة + صوت الجهاز — موديلات Qwen من Alibaba بحصة مجانية',
+      baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
+      keyUrl: 'https://bailian.console.alibabacloud.com/', defaultModel: 'qwen-plus',
+      warn: 'المفتاح مرتبط بمنطقة سنغافورة (العنوان الدولي) عشان الحصة المجانية.' }
   ];
+  var REMOVED_PROVIDER_IDS = ['claude', 'openai', 'deepseek', 'github'];
+
   function providerById(id) {
-    for (var i=0;i<PROVIDERS.length;i++) if (PROVIDERS[i].id===id) return PROVIDERS[i];
+    for (var i = 0; i < PROVIDERS.length; i++) if (PROVIDERS[i].id === id) return PROVIDERS[i];
     return PROVIDERS[0];
   }
-  function trimSlash(u){ return String(u||'').replace(/\/+$/,''); }
-  function chatUrl(provider, baseOverride) {
-    var base = trimSlash(baseOverride || provider.baseUrl);
-    if (provider.kind==='claude') return base + '/messages';
-    return base + '/chat/completions';
+  function isKnownProvider(id) {
+    return PROVIDERS.some(function (p) { return p.id === id; });
   }
-  function providerModelsUrl(provider, baseOverride) {
-    if (provider.id==='github') return 'https://models.github.ai/catalog/models';
-    var base = trimSlash(baseOverride || provider.baseUrl);
-    return base + '/models';
+  // Saved selection of a removed/unknown provider falls back to Gemini.
+  function resolveProviderId(saved) {
+    return isKnownProvider(saved) ? saved : 'gemini';
   }
+  function modeLabelOf(providerOrId) {
+    var p = typeof providerOrId === 'string' ? providerById(providerOrId) : providerOrId;
+    return (p && p.modeLabel) || MODE_TYPED;
+  }
+
+  // Per-provider test status, persisted by the UI:
+  // {state:'ok'|'fail', detail:'…', at:epochMs} or null/undefined.
+  function providerStatusLabel(status, hasKey) {
+    if (!hasKey) return 'مفيش مفتاح';
+    if (!status || !status.state) return 'لم يُختبر';
+    if (status.state === 'ok') return '✅ شغال' + (status.detail ? ' — ' + status.detail : '');
+    return '❌ ' + (status.detail || 'فشل الاختبار');
+  }
+
+  // Fixed endpoints only: the native bridge whitelist rejects custom domains,
+  // so there is no user-editable baseUrl anymore.
+  function chatUrl(provider, model) {
+    if (provider.id === 'gemini') {
+      return provider.baseUrl + '/models/' +
+        encodeURIComponent(String(model || provider.defaultTypedModel).replace(/^models\//, '')) +
+        ':generateContent';
+    }
+    return provider.baseUrl + '/chat/completions';
+  }
+  function providerModelsUrl(provider) {
+    if (provider.id === 'gemini') return modelsUrl('');
+    return provider.baseUrl + '/models';
+  }
+
   // Hosts the native bridge may call (https only). Keep in sync with MainActivity.
-  var ALLOWED_HOSTS = ['generativelanguage.googleapis.com','api.anthropic.com','api.openai.com',
-    'api.groq.com','openrouter.ai','api.deepseek.com','api.mistral.ai','api.cerebras.ai',
-    'integrate.api.nvidia.com','models.github.ai','dashscope-intl.aliyuncs.com'];
+  var ALLOWED_HOSTS = ['generativelanguage.googleapis.com', 'api.groq.com',
+    'openrouter.ai', 'api.mistral.ai', 'api.cerebras.ai',
+    'integrate.api.nvidia.com', 'dashscope-intl.aliyuncs.com'];
   function isAllowedUrl(url) {
     try {
       var u = new URL(String(url));
-      return u.protocol==='https:' && ALLOWED_HOSTS.indexOf(u.hostname)!==-1;
-    } catch(e){ return false; }
+      return u.protocol === 'https:' && ALLOWED_HOSTS.indexOf(u.hostname) !== -1;
+    } catch (e) { return false; }
   }
-  // Parse an OpenAI-compatible /models (or Claude / GitHub catalog) response.
+  // "Get a key" links the native side may open externally.
+  var KEY_URL_HOSTS = ['aistudio.google.com', 'console.groq.com', 'openrouter.ai',
+    'console.mistral.ai', 'cloud.cerebras.ai', 'build.nvidia.com',
+    'bailian.console.alibabacloud.com'];
+  function isAllowedKeyUrl(url) {
+    try {
+      var u = new URL(String(url));
+      return u.protocol === 'https:' && KEY_URL_HOSTS.indexOf(u.hostname) !== -1;
+    } catch (e) { return false; }
+  }
+
   function modelsFromResponse(provider, data) {
     var list = Array.isArray(data) ? data : ((data && data.data) || []);
     var out = [];
-    list.forEach(function(m){
-      var id = typeof m==='string' ? m : (m && (m.id || m.name));
+    list.forEach(function (m) {
+      var id = typeof m === 'string' ? m : (m && (m.id || m.name));
       if (!id) return;
       id = String(id);
-      if (provider && provider.id==='openrouter' && !(/:free$/.test(id) || id==='openrouter/free')) return;
-      if (out.indexOf(id)===-1) out.push(id);
+      if (provider && provider.id === 'openrouter' &&
+          !(/:free$/.test(id) || id === 'openrouter/free')) return;
+      if (out.indexOf(id) === -1) out.push(id);
     });
     return out.sort();
   }
+
   function isQuotaFailure(status, body) {
-    return status===429 || /quota|rate.?limit|insufficient|credit|balance|RESOURCE_EXHAUSTED/i.test(String(body||''));
+    return status === 429 ||
+      /quota|rate.?limit|insufficient|credit|balance|RESOURCE_EXHAUSTED/i.test(String(body || ''));
   }
-  // Order to try when auto-switch is ON: providers after current (wrapping),
-  // only those with a saved key. Text providers only for typed chat fallback
-  // is decided by caller via kinds filter.
+
+  // ---- exact provider errors ----------------------------------------------
+  // Parse the provider's JSON error and classify it in Arabic, always keeping
+  // the provider's exact message (truncated) — never just an HTTP code.
+  function providerErrorMessage(body) {
+    if (!body) return '';
+    var data = body;
+    if (typeof body === 'string') {
+      try { data = JSON.parse(body); } catch (e) { return body.trim().slice(0, 300); }
+    }
+    if (!data || typeof data !== 'object') return String(data).slice(0, 300);
+    var err = data.error;
+    if (typeof err === 'string' && err) return err.slice(0, 300);
+    if (err && typeof err === 'object') {
+      var msg = err.message || err.msg || err.detail || '';
+      var code = err.code || err.status || err.type || '';
+      if (msg) return (String(msg) + (code && String(msg).indexOf(String(code)) === -1
+        ? ' [' + code + ']' : '')).slice(0, 300);
+    }
+    var top = data.message || data.detail || data.msg || '';
+    if (typeof top === 'string' && top) return top.slice(0, 300);
+    return JSON.stringify(data).slice(0, 300);
+  }
+
+  function classifyError(status, exact) {
+    var text = String(exact || '');
+    if (status === 401 || status === 403 ||
+        /api.?key|unauthorized|invalid.*key|permission|forbidden/i.test(text))
+      return { category: 'auth', ar: 'المفتاح مرفوض أو مش مفعّل — اتأكد إنك نسخته صح وإن الخدمة مفعّلة لحسابك' };
+    if (isQuotaFailure(status, text))
+      return { category: 'quota', ar: 'الحد المجاني/المعدل خلص دلوقتي — استنى شوية أو بدّل المزود يدوياً' };
+    if (status === 404 || /not found|does not exist|unknown model|model.*not/i.test(text))
+      return { category: 'model', ar: 'الموديل ده مش موجود أو مش متاح لمفتاحك — اختبر الاتصال واختار موديل من القائمة' };
+    if (status === 400 || /invalid|bad request|unsupported/i.test(text))
+      return { category: 'bad-request', ar: 'الخدمة رفضت شكل الطلب — ممكن الموديل مش بيدعم النوع ده من الرسائل أو المرفقات' };
+    if (status >= 500)
+      return { category: 'server', ar: 'خطأ عند الخدمة نفسها دلوقتي — جرب تاني بعد شوية' };
+    if (!status)
+      return { category: 'network', ar: 'مفيش رد من الخدمة — اتأكد من الإنترنت وجرب تاني' };
+    return { category: 'other', ar: 'الخدمة ردت بخطأ' };
+  }
+
+  // Full user-facing error: Arabic classification + exact provider message.
+  function formatProviderError(providerName, status, body) {
+    var exact = providerErrorMessage(body);
+    var c = classifyError(status, exact);
+    var out = (providerName ? providerName + ': ' : '') + c.ar;
+    if (status) out += ' (HTTP ' + status + ')';
+    if (exact) out += ' — رد الخدمة بالحرف: ' + exact;
+    return out;
+  }
+
+  function emptyReplyError(providerName) {
+    return (providerName || 'الخدمة') +
+      ' ردت من غير أي نص (رد فاضي) — ده مش نجاح؛ جرب تاني أو بدّل الموديل/المزود يدوياً.';
+  }
+
+  // Order to try when auto-switch is ON (it is OFF by default): providers
+  // after current (wrapping) that have a saved key. kinds filters by kind.
   function autoSwitchOrder(currentId, hasKey, kinds) {
     var idx = 0;
-    PROVIDERS.forEach(function(p,i){ if(p.id===currentId) idx=i; });
-    var out=[];
-    for (var n=1;n<=PROVIDERS.length;n++){
-      var p=PROVIDERS[(idx+n)%PROVIDERS.length];
-      if (p.id===currentId) continue;
-      if (kinds && kinds.indexOf(p.kind)===-1) continue;
+    PROVIDERS.forEach(function (p, i) { if (p.id === currentId) idx = i; });
+    var out = [];
+    for (var n = 1; n <= PROVIDERS.length; n++) {
+      var p = PROVIDERS[(idx + n) % PROVIDERS.length];
+      if (p.id === currentId) continue;
+      if (kinds && kinds.indexOf(p.kind) === -1) continue;
       if (hasKey && !hasKey(p.id)) continue;
       out.push(p.id);
     }
     return out;
+  }
+
+  // ---- attachments ----------------------------------------------------------
+  var IMAGE_MAX_BYTES = 4 * 1024 * 1024;
+  var VIDEO_MAX_BYTES = 15 * 1024 * 1024;
+  var TEXT_MAX_BYTES = 200 * 1024;
+  var PDF_MAX_BYTES = 4 * 1024 * 1024;
+  var AUDIO_MAX_BYTES = 15 * 1024 * 1024;
+  var IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+  var TEXT_EXTS = ['txt', 'md', 'markdown', 'json', 'csv', 'log', 'xml', 'html', 'htm',
+    'css', 'js', 'ts', 'py', 'java', 'kt', 'c', 'cpp', 'h', 'sh', 'yml', 'yaml', 'ini', 'srt'];
+
+  function attachmentKindOf(name, mime) {
+    mime = String(mime || '').toLowerCase();
+    var ext = String(name || '').toLowerCase().split('.').pop();
+    if (IMAGE_MIMES.indexOf(mime) !== -1 ||
+        ['png', 'jpg', 'jpeg', 'webp', 'gif'].indexOf(ext) !== -1) return 'image';
+    if (mime.indexOf('video/') === 0 ||
+        ['mp4', 'mov', 'webm', 'mkv', 'avi', '3gp', 'mpeg', 'mpg'].indexOf(ext) !== -1) return 'video';
+    if (mime.indexOf('audio/') === 0 ||
+        ['mp3', 'wav', 'm4a', 'ogg', 'opus', 'aac', 'flac'].indexOf(ext) !== -1) return 'audio';
+    if (mime === 'application/pdf' || ext === 'pdf') return 'pdf';
+    if (mime.indexOf('text/') === 0 || TEXT_EXTS.indexOf(ext) !== -1) return 'text';
+    return null;
+  }
+
+  // {ok:true, kind} or {ok:false, kind, error} with a clear Arabic reason.
+  function validateAttachment(file) {
+    file = file || {};
+    var kind = attachmentKindOf(file.name, file.type);
+    var size = file.size || 0;
+    if (!kind) return { ok: false, kind: null,
+      error: 'نوع الملف ده مش مدعوم — المدعوم: صور (png/jpg/webp/gif)، فيديو، ملفات نصية، PDF، أو صوت.' };
+    var limits = { image: IMAGE_MAX_BYTES, video: VIDEO_MAX_BYTES, text: TEXT_MAX_BYTES,
+                   pdf: PDF_MAX_BYTES, audio: AUDIO_MAX_BYTES };
+    var labels = { image: 'الصورة', video: 'الفيديو', text: 'الملف النصي', pdf: 'ملف PDF', audio: 'الملف الصوتي' };
+    if (size > limits[kind]) {
+      return { ok: false, kind: kind,
+        error: labels[kind] + ' أكبر من الحد المسموح (' +
+          Math.round(limits[kind] / 1024 / 1024 * 10) / 10 + 'MB) — اختار ملف أصغر.' };
+    }
+    return { ok: true, kind: kind };
+  }
+
+  // Vision gate by provider/model heuristics.
+  function supportsVision(providerId, model) {
+    var m = String(model || '').toLowerCase();
+    switch (providerId) {
+      case 'gemini': return true;
+      case 'groq': return /vision|llama-4|scout|maverick/.test(m);
+      case 'openrouter':
+        return /vision|[-/]vl\b|qwen[^/]*vl|gemini|gpt-4o|pixtral|gemma-3|llama-3\.2[^/]*vision|internvl|molmo/.test(m);
+      case 'mistral': return /pixtral|vision/.test(m);
+      case 'qwen': return /qwen[^/]*vl|qwen[^/]*vision|qvq/.test(m);
+      case 'nvidia': return /vision|[-/]vl\b|neva|phi-[^/]*vision/.test(m);
+      case 'cerebras': return false;
+      default: return false;
+    }
+  }
+
+  // Can this provider/model take this attachment kind? {ok, reason}
+  function supportsAttachment(providerId, model, kind) {
+    var prov = providerById(providerId);
+    if (kind === 'text') return { ok: true, reason: '' };
+    if (kind === 'image') {
+      if (supportsVision(providerId, model)) return { ok: true, reason: '' };
+      return { ok: false, reason: 'الموديل المختار (' + (model || prov.name) +
+        ') مش بيشوف صور — اختار موديل رؤية (Vision) أو بدّل لـGemini، أو شيل الصورة.' };
+    }
+    if (kind === 'pdf') {
+      if (providerId === 'gemini') return { ok: true, reason: '' };
+      return { ok: false, reason: 'ملفات PDF بتتبعت لـGemini بس — بدّل لـGemini أو شيل الملف.' };
+    }
+    if (kind === 'video') {
+      if (providerId === 'gemini') return { ok: true, reason: '' };
+      return { ok: false, reason: 'مقاطع الفيديو بتتبعت لـGemini بس (لحد 15MB وبياخد وقت في المعالجة) — ' +
+        prov.name + ' مش بيستقبل فيديو هنا. بدّل لـGemini أو شيل الفيديو.' };
+    }
+    if (kind === 'audio') {
+      // Audio is transcribed with Gemini first, then any provider answers text.
+      return { ok: true, reason: '' };
+    }
+    return { ok: false, reason: 'نوع مرفق مش مدعوم.' };
+  }
+
+  function attachmentPlaceholder(att) {
+    if (!att) return '';
+    var names = { image: 'صورة مرفقة', video: 'فيديو مرفق', text: 'ملف مرفق',
+                  pdf: 'PDF مرفق', audio: 'صوت مرفق' };
+    return '[' + (names[att.kind] || 'مرفق') + ': ' + (att.name || 'ملف') + ']';
+  }
+
+  function defaultAttachmentText(kind, language) {
+    if (language === 'en') {
+      return kind === 'video' ? 'Describe this video' : kind === 'image' ? 'Describe this image'
+        : 'Read this file and summarize it';
+    }
+    return kind === 'video' ? 'صف الفيديو ده' : kind === 'image' ? 'صف الصورة دي'
+      : 'اقرأ الملف ده ولخّصه';
+  }
+
+  // Text-file content inlined into the user message (all typed providers).
+  function inlineTextAttachment(text, att) {
+    if (!att || att.kind !== 'text') return text;
+    return text + '\n\n--- محتوى الملف المرفق (' + (att.name || 'ملف') + ') ---\n' +
+      String(att.textContent || '');
+  }
+
+  // ---- typed chat bodies ----------------------------------------------------
+  // history: [{role:'user'|'assistant', content:'plain text'}] — placeholders
+  // only, never base64. opts: {language, attachment} where attachment is
+  // {kind, name, mime, dataBase64, textContent} applied to the last user turn.
+  function openAiBody(model, history, opts) {
+    opts = opts || {};
+    var messages = [{ role: 'system', content: systemPrompt(opts.language) }];
+    var hist = history.slice(-12);
+    hist.forEach(function (h, i) {
+      var isLastUser = i === hist.length - 1 && h.role === 'user';
+      var content = h.content;
+      if (isLastUser && opts.attachment) {
+        var att = opts.attachment;
+        if (att.kind === 'text') content = inlineTextAttachment(content, att);
+        else if (att.kind === 'image') {
+          content = [
+            { type: 'text', text: content },
+            { type: 'image_url',
+              image_url: { url: 'data:' + (att.mime || 'image/jpeg') + ';base64,' + att.dataBase64 } }
+          ];
+        }
+      }
+      messages.push({ role: h.role, content: content });
+    });
+    return JSON.stringify({ model: model, messages: messages });
+  }
+
+  function openAiText(response) {
+    var choice = response && response.choices && response.choices[0];
+    var content = choice && choice.message && choice.message.content;
+    if (Array.isArray(content)) {
+      return content.filter(function (p) { return p && p.type === 'text'; })
+        .map(function (p) { return p.text; }).join('\n').trim();
+    }
+    return String(content || '').trim();
+  }
+
+  // Gemini REST generateContent body (typed + vision + pdf/video/audio inline).
+  function geminiBody(history, opts) {
+    opts = opts || {};
+    var hist = history.slice(-12);
+    var contents = hist.map(function (h, i) {
+      var isLastUser = i === hist.length - 1 && h.role === 'user';
+      var text = h.content;
+      var parts = [];
+      if (isLastUser && opts.attachment) {
+        var att = opts.attachment;
+        if (att.kind === 'text') text = inlineTextAttachment(text, att);
+        else if (att.dataBase64) {
+          parts.push({ inlineData: { mimeType: att.mime || 'application/octet-stream',
+                                     data: att.dataBase64 } });
+        }
+      }
+      parts.push({ text: text });
+      return { role: h.role === 'assistant' ? 'model' : 'user', parts: parts };
+    });
+    return JSON.stringify({
+      systemInstruction: { parts: [{ text: systemPrompt(opts.language) }] },
+      contents: contents
+    });
+  }
+
+  function geminiText(response) {
+    var cand = response && response.candidates && response.candidates[0];
+    var parts = (cand && cand.content && cand.content.parts) || [];
+    return parts.filter(function (p) { return p && p.text; })
+      .map(function (p) { return p.text; }).join('\n').trim();
+  }
+
+  // Dictation / audio-file transcription via Gemini generateContent.
+  function transcriptionBody(mime, dataBase64, language) {
+    var prompt = language === 'en'
+      ? 'Transcribe this audio exactly as spoken, in its original language. Output only the transcript text, nothing else.'
+      : 'فرّغ الصوت ده نصياً بالحرف زي ما اتقال وبلغته الأصلية. اكتب النص المفرّغ بس من غير أي شرح.';
+    return JSON.stringify({
+      contents: [{ role: 'user', parts: [
+        { inlineData: { mimeType: mime || 'audio/wav', data: dataBase64 } },
+        { text: prompt }
+      ] }]
+    });
   }
 
   var api = {
@@ -284,27 +621,60 @@
     modelsUrl: modelsUrl,
     wsCloseAr: wsCloseAr,
     parseWsData: parseWsData,
+    systemPrompt: systemPrompt,
     setupMessage: setupMessage,
     audioChunkMessage: audioChunkMessage,
     textTurnMessage: textTurnMessage,
     downsampleTo16k: downsampleTo16k,
     floatToPcm16Base64: floatToPcm16Base64,
     pcm16Base64ToFloat32: pcm16Base64ToFloat32,
+    bytesToBase64: bytesToBase64,
+    base64ToBytes: base64ToBytes,
     levelOf: levelOf,
+    batchSizeFor: batchSizeFor,
+    createPcmBatcher: createPcmBatcher,
+    pcmChunksToWavBase64: pcmChunksToWavBase64,
     liveModelsFrom: liveModelsFrom,
-    claudeBody: claudeBody,
-    claudeText: claudeText,
-    openAiBody: openAiBody,
-    openAiText: openAiText,
+    geminiTypedModelsFrom: geminiTypedModelsFrom,
     PROVIDERS: PROVIDERS,
+    REMOVED_PROVIDER_IDS: REMOVED_PROVIDER_IDS,
+    MODE_LIVE: MODE_LIVE,
+    MODE_TYPED: MODE_TYPED,
     providerById: providerById,
+    isKnownProvider: isKnownProvider,
+    resolveProviderId: resolveProviderId,
+    modeLabelOf: modeLabelOf,
+    providerStatusLabel: providerStatusLabel,
     chatUrl: chatUrl,
     providerModelsUrl: providerModelsUrl,
     ALLOWED_HOSTS: ALLOWED_HOSTS,
     isAllowedUrl: isAllowedUrl,
+    KEY_URL_HOSTS: KEY_URL_HOSTS,
+    isAllowedKeyUrl: isAllowedKeyUrl,
     modelsFromResponse: modelsFromResponse,
     isQuotaFailure: isQuotaFailure,
-    autoSwitchOrder: autoSwitchOrder
+    providerErrorMessage: providerErrorMessage,
+    classifyError: classifyError,
+    formatProviderError: formatProviderError,
+    emptyReplyError: emptyReplyError,
+    autoSwitchOrder: autoSwitchOrder,
+    IMAGE_MAX_BYTES: IMAGE_MAX_BYTES,
+    VIDEO_MAX_BYTES: VIDEO_MAX_BYTES,
+    TEXT_MAX_BYTES: TEXT_MAX_BYTES,
+    PDF_MAX_BYTES: PDF_MAX_BYTES,
+    AUDIO_MAX_BYTES: AUDIO_MAX_BYTES,
+    attachmentKindOf: attachmentKindOf,
+    validateAttachment: validateAttachment,
+    supportsVision: supportsVision,
+    supportsAttachment: supportsAttachment,
+    attachmentPlaceholder: attachmentPlaceholder,
+    defaultAttachmentText: defaultAttachmentText,
+    inlineTextAttachment: inlineTextAttachment,
+    openAiBody: openAiBody,
+    openAiText: openAiText,
+    geminiBody: geminiBody,
+    geminiText: geminiText,
+    transcriptionBody: transcriptionBody
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
