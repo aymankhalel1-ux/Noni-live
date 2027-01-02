@@ -254,3 +254,32 @@ test('desktop wiring: shared protocol, attach menu, dictation, sandbox, version-
   assert.doesNotMatch(gitignore, /package-lock/);
   assert.ok(fs.existsSync(path.join(root, 'LICENSE')));
 });
+
+test('0.1.9 gemini typed chain: closed 2.5-flash replaced, ranked from key list', () => {
+  assert.equal(P.GEMINI_TYPED_MODEL, 'gemini-3.5-flash-lite');
+  const list = [
+    { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
+    { name: 'models/gemini-3.5-flash-lite', supportedGenerationMethods: ['generateContent'] },
+    { name: 'models/gemini-3.5-pro', supportedGenerationMethods: ['generateContent'] },
+    { name: 'models/gemini-2.5-flash-native-audio-latest', supportedGenerationMethods: ['bidiGenerateContent'] },
+    { name: 'models/gemini-embedding-001', supportedGenerationMethods: ['embedContent'] },
+    { name: 'models/gemini-3.5-flash-preview-tts', supportedGenerationMethods: ['generateContent'] }
+  ];
+  const ranked = P.geminiTextModelsFrom(list);
+  assert.equal(ranked[0], 'gemini-3.5-flash-lite');
+  assert.ok(!ranked.some((m) => /native-audio|embedding|tts/.test(m)));
+  const chain = P.geminiTypedChain('gemini-2.5-flash', list);
+  assert.equal(chain[0], 'gemini-2.5-flash', 'explicit choice tried first');
+  assert.equal(chain[1], 'gemini-3.5-flash-lite', 'then working fallback on 404');
+  assert.ok(P.isModelUnavailable(404, 'no longer available to new users'));
+  assert.ok(!P.isModelUnavailable(429, 'quota'));
+  assert.match(P.modelDescAr('gemini', 'gemini-2.5-flash-native-audio-latest'), /صوت فوري/);
+  assert.match(P.modelDescAr('groq', 'meta-llama/llama-4-scout-17b'), /صور/);
+  const app = fs.readFileSync(path.join(root, 'src/app.js'), 'utf8');
+  assert.match(app, /readBtn/, 'read-aloud button');
+  assert.match(app, /autoRead/, 'auto-read toggle');
+  assert.match(app, /versionMenu/, 'top version switcher');
+  const main = fs.readFileSync(path.join(root, 'src/main.js'), 'utf8');
+  assert.match(main, /geminiGenerate/, 'typed/dictation fallback in main');
+  assert.doesNotMatch(main, /GEMINI_TYPED_MODEL\) \+ ':generateContent'/, 'no single closed model for dictation');
+});

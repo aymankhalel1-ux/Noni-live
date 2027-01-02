@@ -18,7 +18,7 @@
 
 ## التثبيت
 
-نزّل `Noni-Live-Setup-0.1.8.exe` من Releases وشغّله ودوس Next.
+نزّل `Noni-Live-Setup-0.1.9.exe` من Releases وشغّله ودوس Next.
 لو ظهر SmartScreen: More info ثم Run anyway.
 
 ## أول تشغيل

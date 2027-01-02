@@ -14,7 +14,9 @@
     'gemini-2.5-flash-preview-native-audio-dialog',
     'gemini-2.0-flash-live-001'
   ];
-  const GEMINI_TYPED_MODEL = 'gemini-2.5-flash';
+  const GEMINI_TYPED_MODEL = 'gemini-3.5-flash-lite';
+  const GEMINI_TYPED_FALLBACKS = ['gemini-3.5-flash-lite', 'gemini-3.5-flash',
+    'gemini-3.1-flash-lite', 'gemini-3-flash', 'gemini-2.5-flash-lite'];
   const VOICES = ['Aoede', 'Kore', 'Leda', 'Zephyr', 'Puck', 'Charon', 'Fenrir', 'Orus'];
 
   const LIVE_LABEL = '🎙 صوت فوري Live';
@@ -103,6 +105,47 @@
     }).map((m) => (m.name || '').replace('models/', ''));
   }
 
+  /* موديلات كتابة Gemini من قائمة مفتاحك: generateContent بس،
+     من غير Live/TTS/صور/تضمين، والأخف والأحدث الأول */
+  function geminiTextScore(name) {
+    const m = name.toLowerCase();
+    let s = 0;
+    const ver = m.match(/gemini-(\d+)\.(\d+)/);
+    if (ver) s += Number(ver[1]) * 100 + Number(ver[2]) * 10;
+    if (/flash-lite/.test(m)) s += 40; else if (/flash/.test(m)) s += 30;
+    if (/pro/.test(m)) s -= 25;
+    if (/exp|preview|thinking|image|tts|audio|live|embedding|imagen|veo|aqa/.test(m)) s -= 60;
+    if (m === GEMINI_TYPED_MODEL) s += 15;
+    return s;
+  }
+  function geminiTextModelsFrom(models) {
+    const names = (models || []).map((m) => {
+      if (typeof m === 'string') return { name: m.replace('models/', ''), methods: null };
+      return { name: ((m && m.name) || '').replace('models/', ''),
+               methods: (m && m.supportedGenerationMethods) || null };
+    }).filter((x) => x.name && /^gemini-/.test(x.name)
+      && !/live|native-audio|tts|embedding|imagen|veo|aqa|image-generation/.test(x.name)
+      && (!x.methods || x.methods.includes('generateContent')));
+    return [...new Set(names.map((x) => x.name))]
+      .sort((a, b) => geminiTextScore(b) - geminiTextScore(a) || a.localeCompare(b));
+  }
+  function geminiTypedChain(preferred, models) {
+    const pref = preferred && !/live|native-audio/.test(preferred) ? [preferred] : [];
+    return [...new Set([...pref, ...geminiTextModelsFrom(models), ...GEMINI_TYPED_FALLBACKS])];
+  }
+  function isModelUnavailable(status, message) {
+    return status === 404 || /model.*(not found|does not exist|not available|no longer available)/i.test(String(message || ''));
+  }
+  function modelDescAr(providerId, model) {
+    const m = String(model || '').toLowerCase();
+    if (providerId === 'gemini' && /live|native-audio/.test(m)) return '🎙 صوت فوري Live — كلام مباشر';
+    if (providerId === 'gemini') return '✍ كتابة وصور وفيديو وPDF وإملاء';
+    if (/vl|vision|scout|pixtral|multimodal|llama-4/.test(m)) return '✍ كتابة + بيشوف صور 📷';
+    if (/120b|large|max|plus|70b|72b/.test(m)) return '✍ كتابة — الأقوى، ممكن يوصل لحده أسرع';
+    if (/lite|mini|small|turbo|8b|20b|flash/.test(m)) return '✍ كتابة — سريع وخفيف';
+    if (/:free|free/.test(m)) return '✍ كتابة — مجاني';
+    return '✍ كتابة + صوت الجهاز';
+  }
   function systemInstruction(language) {
     return language === 'en'
       ? 'You are Noni, a warm friendly voice assistant. Speak English, keep replies short and natural. You only chat; you cannot control the computer or execute commands, so say that plainly if asked.'
@@ -467,9 +510,9 @@
     return (map[name] || 'مش قادرة أوصل للميكروفون') + (name || msg ? ' (' + [name, msg].filter(Boolean).join(': ') + ')' : '');
   }
 
-  return { MODELS, GEMINI_TYPED_MODEL, VOICES, PROVIDERS, LIVE_LABEL, TYPED_LABEL,
+  return { MODELS, GEMINI_TYPED_MODEL, GEMINI_TYPED_FALLBACKS, VOICES, PROVIDERS, LIVE_LABEL, TYPED_LABEL,
            providerById, resolveProviderId, providerStatusText, autoSwitchOrder,
-           modelsFromResponse, preferFreeModels, liveModelsFrom,
+           modelsFromResponse, preferFreeModels, liveModelsFrom, geminiTextModelsFrom, geminiTypedChain, isModelUnavailable, modelDescAr,
            systemInstruction, canUseVision, visionHintAr, validateAttachment,
            defaultPromptFor, historyContentFor, ATTACH_LIMITS, IMAGE_MIMES, VIDEO_MIMES, AUDIO_MIMES,
            buildOpenAIRequest, buildGeminiRequest, geminiTypedModel,

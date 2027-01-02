@@ -15,6 +15,13 @@
   </div>
 </header>
 
+<div id="versionWrap">
+  <button id="versionBtn" type="button" aria-haspopup="listbox" aria-expanded="false" title="بدّل إصدار النموذج المختار">
+    <span id="versionBtnLabel">الإصدار:</span>
+    <span id="versionBtnModel" dir="ltr">gemini-2.5-flash-native-audio-latest · ✍ gemini-3.5-flash-lite</span><span class="chev">▾</span>
+  </button>
+  <div id="versionMenu" role="listbox" hidden></div>
+</div>
 <section id="stage">
   <div id="orb"><div id="orbCore">ن</div></div>
   <div id="status">جاهزة — دوس ابدأ الكلام أو اكتب تحت</div>
@@ -62,6 +69,10 @@
   <p class="hint">اختار الموديل من القائمة في الشاشة الرئيسية — التبديل يدوي، وكل مزود له مفتاحه وحدّه لوحده.
   🎙 الصوت الفوري على Gemini Live بس، وباقي المزودين ✍ للكتابة والرد بصوت الجهاز.
   Gemini كمان بيرد كتابة وبيشوف صور وفيديو (لحد 15MB) وPDF بنفس المفتاح.</p>
+  <label class="autoSettings">
+    <input id="autoReadSettings" type="checkbox" checked>
+    اقرأ الرد المكتوب بصوت الجهاز تلقائياً (وزرار 🔊 تحت كل رد بيقرأه أو يوقفه)
+  </label>
   <label class="autoSettings">
     <input id="autoSwitchSettings" type="checkbox">
     تبديل تلقائي عند الفشل أو انتهاء الحد (مقفول افتراضياً — شغّله بس لو عاوزه)

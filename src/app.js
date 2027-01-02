@@ -7,7 +7,8 @@ const els = {
   modelBtn: $('modelBtn'), modelBtnName: $('modelBtnName'), modelBtnMode: $('modelBtnMode'),
   modelBtnModel: $('modelBtnModel'),
   modelMenu: $('modelMenu'), autoSwitch: $('autoSwitch'), autoSwitchSettings: $('autoSwitchSettings'),
-  providerSettings: $('providerSettings'),
+  providerSettings: $('providerSettings'), versionBtn: $('versionBtn'), versionBtnModel: $('versionBtnModel'),
+  versionMenu: $('versionMenu'), autoReadSettings: $('autoReadSettings'),
   attachBtn: $('attachBtn'), attachMenu: $('attachMenu'), attachPreview: $('attachPreview'),
   attachHint: $('attachHint'), dictateBtn: $('dictateBtn'),
   imageInput: $('imageInput'), videoInput: $('videoInput'), fileInput: $('fileInput'),
@@ -19,7 +20,8 @@ const els = {
 const refs = {};
 
 let cfg = {
-  provider: 'gemini', autoSwitch: false,
+  provider: 'gemini', autoSwitch: false, autoRead: true,
+  geminiTypedModel: P.GEMINI_TYPED_MODEL, dynamicTypedModels: [],
   models: {}, dynamicModels: {}, providerStatus: {}, baseUrls: {},
   voice: 'Aoede', ttsVoice: '', language: 'ar', micId: ''
 };
@@ -29,7 +31,7 @@ for (const d of P.PROVIDERS) hasKeys[d.id] = false;
 let ws = null, wsReady = false, talking = false, wsIntentionalClose = false;
 let pendingAttachment = null, pendingPreviewUrl = '';
 let requestPending = false, currentRequestId = null;
-let dictating = false, dictateStop = null;
+let dictating = false, dictateStop = null, dictatePeak = 0;
 let micStream = null, audioCtx = null, captureNode = null, captureGain = null, playCtx = null;
 let playHead = 0, playSources = [];
 let candidates = [], modelTryIndex = 0;
@@ -40,7 +42,10 @@ function setStatus(t) { els.status.textContent = t; }
 function bubble(kind, text) {
   const d = document.createElement('div');
   d.className = 'bubble ' + kind;
-  d.textContent = text;
+  const span = document.createElement('span');
+  span.className = 'bubbleText'; span.textContent = text;
+  d.appendChild(span);
+  if (kind === 'noni' && text) addReadBtn(d);
   els.chat.appendChild(d);
   els.chat.scrollTop = els.chat.scrollHeight;
   requestAnimationFrame(() => { els.chat.scrollTop = els.chat.scrollHeight; });
@@ -49,10 +54,21 @@ function bubble(kind, text) {
 function appendBubble(kind, delta) {
   let cur = kind === 'me' ? curUserBubble : curNoniBubble;
   if (!cur) { cur = bubble(kind, ''); if (kind === 'me') curUserBubble = cur; else curNoniBubble = cur; }
-  cur.textContent += delta;
+  cur.querySelector('.bubbleText').textContent += delta;
   els.chat.scrollTop = els.chat.scrollHeight;
 }
-function endTurn() { curUserBubble = null; curNoniBubble = null; }
+function endTurn() {
+  if (curNoniBubble && curNoniBubble.querySelector('.bubbleText').textContent.trim()
+      && !curNoniBubble.querySelector('.readBtn')) addReadBtn(curNoniBubble);
+  curUserBubble = null; curNoniBubble = null;
+}
+function addReadBtn(bubbleEl) {
+  const b = document.createElement('button');
+  b.type = 'button'; b.className = 'readBtn'; b.textContent = '🔊 اقرأ الرد';
+  b.title = 'اقرأ الرد ده بصوت الجهاز، ودوس تاني عشان توقف';
+  b.onclick = () => speakDevice(bubbleEl.querySelector('.bubbleText').textContent, b);
+  bubbleEl.appendChild(b);
+}
 function fillSelect(sel, values, current) {
   const keep = current || sel.value;
   sel.innerHTML = '';
@@ -100,7 +116,9 @@ function renderPicker() {
   els.modelBtnName.textContent = def.name;
   els.modelBtnMode.textContent = def.modeLabel;
   els.modelBtnModel.textContent = selectedModel(def.id);
-  els.modelBtnModel.title = selectedModel(def.id);
+  els.modelBtnModel.title = selectedModel(def.id)
+    + (def.id === 'gemini' ? ' · كتابة: ' + cfg.geminiTypedModel : '');
+  renderVersionBtn();
   els.modelMenu.innerHTML = '';
   for (const d of P.PROVIDERS) {
     const b = document.createElement('button');
@@ -133,6 +151,77 @@ function closePicker() {
   els.modelMenu.hidden = true;
   els.modelBtn.setAttribute('aria-expanded', 'false');
 }
+function currentVersionLabel() {
+  return cfg.provider === 'gemini'
+    ? selectedModel('gemini') + ' · ✍ ' + cfg.geminiTypedModel
+    : selectedModel(cfg.provider);
+}
+function renderVersionBtn() {
+  if (!els.versionBtnModel) return;
+  els.versionBtnModel.textContent = currentVersionLabel();
+  els.versionBtnModel.title = currentVersionLabel();
+}
+function versionOptions() {
+  const id = cfg.provider, def = P.providerById(id);
+  if (id === 'gemini') {
+    const live = [...new Set([...(cfg.dynamicModels.gemini || []), ...P.MODELS])];
+    const typed = [...new Set([...(cfg.dynamicTypedModels || []), ...P.GEMINI_TYPED_FALLBACKS])];
+    return [...live.map((m) => ({ model: m, kind: 'live' })),
+            ...typed.map((m) => ({ model: m, kind: 'typed' }))];
+  }
+  return [...new Set([...(cfg.dynamicModels[id] || []), ...def.defaultModels])]
+    .map((m) => ({ model: m, kind: 'typed' }));
+}
+function closeVersionMenu() {
+  els.versionMenu.hidden = true;
+  els.versionBtn.setAttribute('aria-expanded', 'false');
+}
+function renderVersionMenu() {
+  const def = P.providerById(cfg.provider);
+  els.versionMenu.innerHTML = '';
+  const head = document.createElement('div');
+  head.className = 'mDesc';
+  head.textContent = 'إصدارات ' + def.name + ' — دوس على إصدار عشان تبدّل له على طول:';
+  els.versionMenu.appendChild(head);
+  for (const o of versionOptions()) {
+    const cur = cfg.provider === 'gemini'
+      ? (o.kind === 'live' ? o.model === selectedModel('gemini') : o.model === cfg.geminiTypedModel)
+      : o.model === selectedModel(cfg.provider);
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'modelRow'; b.setAttribute('role', 'option');
+    b.setAttribute('aria-selected', cur ? 'true' : 'false');
+    const check = document.createElement('span');
+    check.className = 'check'; check.textContent = cur ? '✓' : '';
+    const body = document.createElement('span'); body.className = 'mBody';
+    const name = document.createElement('span');
+    name.className = 'mName'; name.dir = 'ltr'; name.textContent = o.model;
+    const desc = document.createElement('div');
+    desc.className = 'mDesc'; desc.textContent = P.modelDescAr(cfg.provider, o.model);
+    body.append(name, desc); b.append(check, body);
+    b.onclick = () => selectVersion(o);
+    els.versionMenu.appendChild(b);
+  }
+}
+async function selectVersion(o) {
+  closeVersionMenu();
+  if (cfg.provider === 'gemini' && o.kind === 'typed') cfg.geminiTypedModel = o.model;
+  else {
+    cfg.models[cfg.provider] = { model: o.model, manual: '' };
+    if (refs[cfg.provider]) { fillProviderModels(cfg.provider); refs[cfg.provider].model.value = o.model; refs[cfg.provider].manual.value = ''; }
+    if (cfg.provider === 'gemini') closeWsIntentionally();
+  }
+  renderPicker(); updateAttachState();
+  await window.noni.saveSettings({ models: cfg.models, geminiTypedModel: cfg.geminiTypedModel,
+    provider: cfg.provider, autoSwitch: !!cfg.autoSwitch, autoRead: !!cfg.autoRead });
+  bubble('sys', 'بقيت على إصدار ' + o.model + ' — ' + P.modelDescAr(cfg.provider, o.model));
+}
+els.versionBtn.onclick = (e) => {
+  e.stopPropagation();
+  const open = els.versionMenu.hidden;
+  if (open) renderVersionMenu();
+  els.versionMenu.hidden = !open;
+  els.versionBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+};
 els.modelBtn.onclick = (e) => {
   e.stopPropagation();
   const open = els.modelMenu.hidden;
@@ -142,11 +231,12 @@ els.modelBtn.onclick = (e) => {
 };
 document.addEventListener('click', (e) => {
   if (!els.modelMenu.hidden && !els.modelMenu.contains(e.target)) closePicker();
+  if (!els.versionMenu.hidden && !els.versionMenu.contains(e.target)) closeVersionMenu();
   if (!els.attachMenu.hidden && !els.attachMenu.contains(e.target)
       && e.target !== els.attachBtn) closeAttachMenu();
 });
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') { closePicker(); closeAttachMenu(); }
+  if (e.key === 'Escape') { closePicker(); closeVersionMenu(); closeAttachMenu(); }
 });
 
 /* تبديل يدوي بس — بيتحفظ على طول */
@@ -185,6 +275,12 @@ async function setAutoSwitch(on) {
 }
 els.autoSwitch.onchange = () => setAutoSwitch(els.autoSwitch.checked);
 els.autoSwitchSettings.onchange = () => setAutoSwitch(els.autoSwitchSettings.checked);
+if (els.autoReadSettings) els.autoReadSettings.onchange = async () => {
+  cfg.autoRead = els.autoReadSettings.checked;
+  if (!cfg.autoRead && 'speechSynthesis' in window) speechSynthesis.cancel();
+  await window.noni.saveSettings({ autoRead: cfg.autoRead });
+  bubble('sys', cfg.autoRead ? 'قراءة الرد المكتوب تلقائياً اتشغّلت 🔊' : 'قراءة الرد التلقائية اتقفلت — زرار 🔊 تحت كل رد لسه شغال.');
+};
 
 /* ---------- إعدادات كل مزود (قابلة للطي) ---------- */
 function providerModelOptions(id) {
@@ -297,6 +393,10 @@ async function loadSettings() {
   /* مزود محفوظ اتشال من القائمة النهائية يرجع Gemini */
   cfg.provider = P.resolveProviderId(cfg.provider);
   cfg.autoSwitch = !!saved.autoSwitch; /* مقفول افتراضياً */
+  cfg.autoRead = saved.autoRead !== false; /* القراءة التلقائية شغالة إلا لو قفلها */
+  cfg.geminiTypedModel = saved.geminiTypedModel || P.GEMINI_TYPED_MODEL;
+  cfg.dynamicTypedModels = saved.dynamicTypedModels || [];
+  if (els.autoReadSettings) els.autoReadSettings.checked = cfg.autoRead;
   hasKeys = { ...hasKeys, ...(savedKeys || { gemini: !!hasKey }) };
   for (const d of P.PROVIDERS) {
     fillProviderModels(d.id);
@@ -339,7 +439,8 @@ function collectSettings() {
     baseUrls[d.id] = r && r.baseUrl ? r.baseUrl.value.trim() : ((cfg.baseUrls || {})[d.id] || '');
   }
   return {
-    provider: cfg.provider, autoSwitch: !!cfg.autoSwitch,
+    provider: cfg.provider, autoSwitch: !!cfg.autoSwitch, autoRead: !!cfg.autoRead,
+    geminiTypedModel: cfg.geminiTypedModel, dynamicTypedModels: cfg.dynamicTypedModels,
     models, dynamicModels: cfg.dynamicModels, providerStatus: cfg.providerStatus, baseUrls,
     model: models.gemini.model, manualModel: models.gemini.manual,
     voice: els.voice.value, ttsVoice: els.ttsVoice.value,
@@ -473,17 +574,30 @@ function listTtsVoices() {
   if (keep && [...els.ttsVoice.options].some((o) => o.value === keep)) els.ttsVoice.value = keep;
 }
 if ('speechSynthesis' in window) speechSynthesis.onvoiceschanged = listTtsVoices;
-function speakDevice(text) {
-  if (!('speechSynthesis' in window) || !text) return;
+let speakingBtn = null;
+function resetReadBtn() {
+  if (speakingBtn) speakingBtn.textContent = '🔊 اقرأ الرد';
+  speakingBtn = null;
+  document.body.classList.remove('speaking');
+}
+function speakDevice(text, btn) {
+  if (!('speechSynthesis' in window) || !text || !String(text).trim()) return;
+  if (btn && speakingBtn === btn && (speechSynthesis.speaking || speechSynthesis.pending)) {
+    speechSynthesis.cancel(); resetReadBtn(); return;
+  }
   speechSynthesis.cancel();
-  const u = new SpeechSynthesisUtterance(text);
+  resetReadBtn();
+  const u = new SpeechSynthesisUtterance(String(text).slice(0, 2000));
   u.lang = cfg.language === 'en' ? 'en-US' : 'ar-EG';
   const voices = speechSynthesis.getVoices();
   const chosen = voices.find((v) => v.voiceURI === (els.ttsVoice.value || cfg.ttsVoice))
     || voices.find((v) => v.lang && v.lang.toLowerCase().startsWith(cfg.language === 'en' ? 'en' : 'ar'));
   if (chosen) u.voice = chosen;
+  speakingBtn = btn || null;
+  if (btn) btn.textContent = '⏹ وقّف القراءة';
   u.onstart = () => document.body.classList.add('speaking');
-  u.onend = u.onerror = () => document.body.classList.remove('speaking');
+  u.onend = u.onerror = resetReadBtn;
+  speechSynthesis.resume();
   speechSynthesis.speak(u);
 }
 /* ---------- المرفقات: صور / فيديو / ملفات (من غير كاميرا) ---------- */
@@ -588,9 +702,10 @@ async function handlePickedFile(file, source) {
     }
     setStatus('بفرّغ الملف الصوتي…');
     const r = await window.noni.transcribe({
-      mimeType: mime === 'audio/x-m4a' ? 'audio/mp4' : mime,
+      mimeType: mime === 'audio/x-m4a' ? 'audio/mp4' : mime, typedModel: cfg.geminiTypedModel,
       dataBase64: await fileToBase64(file), language: cfg.language
     });
+    if (r.modelUsed) { cfg.geminiTypedModel = r.modelUsed; renderPicker(); }
     if (!r.ok) {
       bubble('sys', r.display || r.error);
       setStatus('تفريغ الصوت فشل');
@@ -650,6 +765,7 @@ async function toggleDictation() {
     node.onaudioprocess = (e) => {
       const samples = e.inputBuffer.getChannelData(0).slice(0);
       chunks.push(samples);
+      dictatePeak = Math.max(dictatePeak, P.levelOf(samples));
       els.level.style.width = Math.round(P.levelOf(samples) * 100) + '%';
     };
     src.connect(node); node.connect(gain); gain.connect(ctx.destination);
@@ -659,7 +775,7 @@ async function toggleDictation() {
     if (ctx) ctx.close().catch(() => {});
     return;
   }
-  dictating = true;
+  dictating = true; dictatePeak = 0;
   els.dictateBtn.textContent = '⏹';
   els.dictateBtn.classList.add('on');
   setStatus('بسمعك للإملاء… دوس ⏹ لما تخلص (أقصى دقيقة)');
@@ -675,17 +791,23 @@ async function toggleDictation() {
     stream.getTracks().forEach((t) => t.stop());
     ctx.close().catch(() => {});
     const total = chunks.reduce((a, b) => a + b.length, 0);
-    if (!total) { setStatus('ما سمعتش حاجة'); return; }
+    if (!total || dictatePeak < 0.02) {
+      bubble('sys', 'الإملاء: ما سمعتش صوت واضح — قرّب من الميك واتأكد إنه مش مكتوم، ودوس 🎤 وجرب تاني.');
+      setStatus('ما سمعتش صوت واضح');
+      return;
+    }
     const merged = new Float32Array(total);
     let off = 0; for (const c of chunks) { merged.set(c, off); off += c.length; }
     const wav = P.encodeWavPcm16(P.downsample(merged, sampleRate, 16000), 16000);
     setStatus('بكتب اللي قلته…');
     const r = await window.noni.transcribe({
-      mimeType: 'audio/wav', dataBase64: P.bytesToBase64(wav), language: cfg.language
+      mimeType: 'audio/wav', dataBase64: P.bytesToBase64(wav),
+      language: cfg.language, typedModel: cfg.geminiTypedModel
     });
+    if (r.modelUsed) { cfg.geminiTypedModel = r.modelUsed; renderPicker(); }
     if (!r.ok) {
-      bubble('sys', r.display || r.error);
-      setStatus('الإملاء فشل');
+      bubble('sys', 'الإملاء فشل: ' + (r.display || r.error));
+      setStatus('الإملاء فشل — السبب مكتوب فوق');
       return;
     }
     els.input.value = (els.input.value.trim() ? els.input.value.trim() + ' ' : '') + r.text;
@@ -751,9 +873,13 @@ async function sendTypedToProvider(text, attachment) {
       }
       if (i > 0) bubble('sys', 'التبديل التلقائي: بجرب ' + def.name + ' (' + selectedModel(id) + ')…');
       const r = await window.noni.sendChat({
-        provider: id, model: selectedModel(id), baseUrl: (cfg.baseUrls || {})[id] || '',
+        provider: id, model: selectedModel(id), typedModel: cfg.geminiTypedModel,
+        baseUrl: (cfg.baseUrls || {})[id] || '',
         language: cfg.language, messages: history, attachment, requestId
       });
+      if (r.modelUsed && r.modelUsed !== cfg.geminiTypedModel) {
+        cfg.geminiTypedModel = r.modelUsed; renderPicker();
+      }
       if (r.ok) {
         setProviderStatus(id, { state: 'ok', at: Date.now() });
         if (id !== cfg.provider) {
@@ -763,9 +889,9 @@ async function sendTypedToProvider(text, attachment) {
           bubble('sys', 'كمّلت على ' + def.name + ' — بقى هو المختار دلوقتي.');
         }
         history.push({ role: 'assistant', content: r.text });
-        bubble('noni', r.text);
+        const replyBubble = bubble('noni', r.text);
         setStatus('جاهزة — اكتب تاني');
-        speakDevice(r.text);
+        if (cfg.autoRead) speakDevice(r.text, replyBubble.querySelector('.readBtn'));
         clearAttachment();
         return;
       }
@@ -1023,6 +1149,13 @@ async function testProvider(id) {
   }
   setProviderStatus(id, { state: 'ok', at: Date.now() });
   const models = id === 'gemini' ? (r.liveModels || []) : (r.models || []);
+  if (id === 'gemini' && (r.textModels || []).length) {
+    cfg.dynamicTypedModels = r.textModels.slice(0, 100);
+    if (!cfg.dynamicTypedModels.includes(cfg.geminiTypedModel)) {
+      cfg.geminiTypedModel = cfg.dynamicTypedModels[0];
+    }
+    renderPicker();
+  }
   if (models.length) {
     cfg.dynamicModels = { ...cfg.dynamicModels, [id]: models.slice(0, 300) };
     if (!providerModelOptions(id).includes(cfg.models[id].model)) cfg.models[id].model = models[0];

@@ -297,7 +297,11 @@ test('UI: attach menu (no camera), dictation, picker, CSP, overflow guards', () 
   assert.match(app, /testProvider/);
   assert.match(app, /tryTextChain/);
   assert.match(app, /بدّلت تلقائياً/);
-  assert.match(app, /speakDevice\(reply\)/);
+  assert.match(app, /speakDevice\(reply/, 'auto-read typed reply');
+  assert.match(app, /autoRead/, 'auto-read toggle');
+  assert.match(app, /readBtn|اسمع الرد/, 'read-aloud button');
+  assert.match(app, /switchVersion/, 'top version switcher');
+  assert.match(app, /geminiTypedRequest/, 'typed fallback chain');
   assert.match(app, /bridge\.saveKey\(prov\.id, v\)/);
   // dictation inserts into the box, never auto-sends
   assert.match(app, /transcribeAudio/);

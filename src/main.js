@@ -273,6 +273,44 @@ function failFrom(status, data) {
   const e = P.parseProviderError(status, data);
   return { ok: false, error: e.display, providerMessage: e.providerMessage, status: e.status };
 }
+let geminiTextCache = null;
+async function geminiTextModels(key, signal) {
+  if (geminiTextCache) return geminiTextCache;
+  try {
+    const { res, data } = await fetchJson(providerById('gemini').baseUrl + '/v1beta/models?pageSize=200', {
+      headers: { 'x-goog-api-key': key }, signal: signal || AbortSignal.timeout(30000)
+    });
+    if (res.ok) geminiTextCache = data.models || [];
+  } catch {}
+  return geminiTextCache || [];
+}
+/* كتابة/إملاء/صور Gemini: جرّب المختار، ولو اتقفل (404) اللي بعده من قائمة مفتاحك */
+async function geminiGenerate(key, preferred, makeBody, signal) {
+  const models = await geminiTextModels(key, signal);
+  const saved = readSettings().geminiTypedModel;
+  const chain = P.geminiTypedChain(preferred || saved, models);
+  let last = null;
+  for (const model of chain.slice(0, 6)) {
+    const { res, data } = await fetchJson(
+      providerById('gemini').baseUrl + '/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
+        method: 'POST',
+        headers: { 'x-goog-api-key': key, 'content-type': 'application/json' },
+        body: JSON.stringify(makeBody(model)), signal
+      });
+    if (res.ok) {
+      const text = P.extractGeminiText(data);
+      if (text) {
+        try { writeSettings(sanitizeSettings({ ...readSettings(), geminiTypedModel: model })); } catch {}
+        return { ok: true, text, modelUsed: model };
+      }
+      last = { ok: false, error: P.emptyReplyError().display };
+      continue;
+    }
+    last = failFrom(res.status, data);
+    if (!P.isModelUnavailable(res.status, last.providerMessage)) return last;
+  }
+  return last || { ok: false, error: 'مفيش موديل كتابة متاح لمفتاحك دلوقتي' };
+}
 function networkFail(err) {
   if (err && err.name === 'AbortError') {
     return { ok: false, error: 'الطلب اتلغى', cancelled: true };
@@ -295,7 +333,9 @@ ipcMain.handle('provider:test', async (_e, opts) => {
       });
       if (!res.ok) return failFrom(res.status, data);
       const models = data.models || [];
+      geminiTextCache = models;
       return { ok: true, liveModels: P.liveModelsFrom(models),
+               textModels: P.geminiTextModelsFrom(models),
                models: models.map((m) => (m.name || '').replace('models/', '')) };
     }
     const { res, data } = await fetchJson(providerBase(def, opts) + '/models', {
@@ -354,17 +394,10 @@ ipcMain.handle('chat:send', async (_e, opts) => {
   const signal = AbortSignal.any([AbortSignal.timeout(120000), controller.signal]);
   try {
     if (def.id === 'gemini') {
-      const typedModel = P.geminiTypedModel(model);
-      const { res, data } = await fetchJson(
-        def.baseUrl + '/v1beta/models/' + encodeURIComponent(typedModel) + ':generateContent', {
-          method: 'POST',
-          headers: { 'x-goog-api-key': key, 'content-type': 'application/json' },
-          body: JSON.stringify(P.buildGeminiRequest({ model: typedModel, language, messages, attachment })),
-          signal
-        });
-      if (!res.ok) return failFrom(res.status, data);
-      const text = P.extractGeminiText(data);
-      return text ? { ok: true, text } : { ok: false, error: P.emptyReplyError().display };
+      const preferred = String((opts && opts.typedModel) || '').trim()
+        || (/live|native-audio/.test(model) ? '' : model);
+      return await geminiGenerate(key, preferred,
+        (m) => P.buildGeminiRequest({ model: m, language, messages, attachment }), signal);
     }
     const { res, data } = await fetchJson(providerBase(def, opts) + '/chat/completions', {
       method: 'POST',
@@ -404,18 +437,11 @@ ipcMain.handle('gemini:transcribe', async (_e, opts) => {
     ? 'Transcribe this audio exactly as spoken. Return only the transcription text, nothing else.'
     : 'فرّغ الصوت ده نصاً زي ما اتقال بالظبط. رجّع نص التفريغ بس من غير أي كلام زيادة.';
   try {
-    const { res, data } = await fetchJson(
-      providerById('gemini').baseUrl + '/v1beta/models/'
-        + encodeURIComponent(P.GEMINI_TYPED_MODEL) + ':generateContent', {
-        method: 'POST',
-        headers: { 'x-goog-api-key': key, 'content-type': 'application/json' },
-        body: JSON.stringify({ contents: [{ role: 'user', parts: [
-          { text: prompt }, { inlineData: { mimeType, data: dataBase64 } }
-        ] }] }),
-        signal: AbortSignal.timeout(120000)
-      });
-    if (!res.ok) return failFrom(res.status, data);
-    const text = P.extractGeminiText(data);
-    return text ? { ok: true, text } : { ok: false, error: 'ما سمعتش كلام واضح — جرب تاني وقرّب من الميك' };
+    const r = await geminiGenerate(key, String((opts && opts.typedModel) || ''),
+      () => ({ contents: [{ role: 'user', parts: [
+        { text: prompt }, { inlineData: { mimeType, data: dataBase64 } }
+      ] }] }), AbortSignal.timeout(120000));
+    return r.ok ? r : (r.error && /فاضي/.test(r.error)
+      ? { ok: false, error: 'ما سمعتش كلام واضح — جرب تاني وقرّب من الميك' } : r);
   } catch (err) { return networkFail(err); }
 });

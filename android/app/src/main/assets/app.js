@@ -1,6 +1,7 @@
-// Noni Live Android UI: model picker + Gemini Live voice + typed/vision chat
-// + attachments + dictation. Encrypted keys via AndroidBridge (Keystore).
-// Chat only, no execution. Manual provider switching; auto-switch OFF default.
+// Noni Live Android UI: top model-version switcher + Gemini Live voice +
+// typed/vision chat + read-aloud + attachments + dictation. Encrypted keys
+// via AndroidBridge (Keystore). Chat only, no execution. Manual switching;
+// provider auto-switch OFF by default, auto-read ON by default.
 (function () {
   'use strict';
   var P = window.NoniProtocol;
@@ -61,6 +62,15 @@
   // falls back to Gemini.
   settings.provider = P.resolveProviderId(settings.provider);
   if (typeof settings.autoSwitch !== 'boolean') settings.autoSwitch = false; // OFF by default
+  // Read typed replies aloud with the device voice: ON by default (a typed
+  // Groq reply with no sound and no button was the 0.1.8 complaint).
+  if (typeof settings.autoRead !== 'boolean') settings.autoRead = true;
+  // 0.1.9: gemini-2.5-flash is closed to new users. A saved (non-manual)
+  // selection of it moves to the new default; the request chain still falls
+  // back through the key's own list if that model is unavailable too.
+  if (settings.typedModels.gemini === P.GEMINI_OLD_TYPED_DEFAULT &&
+      !String(settings.geminiTypedManual || '').trim())
+    settings.typedModels.gemini = P.GEMINI_TYPED_DEFAULT;
 
   function persist() {
     try { localStorage.setItem('noni-live-settings', JSON.stringify(settings)); } catch (e) {}
@@ -100,48 +110,117 @@
   }
   function saveSettingsLocal() { collectFromDom(); persist(); refreshPicker(); }
 
-  // ---- model picker + provider accordions ----------------------------------
+  // ---- top model-version switcher + provider accordions --------------------
+  // The top button shows the current model name; tapping it opens the
+  // versions of the SELECTED provider only (dynamic from the key's model
+  // list + defaults, deduped), each with an Arabic description and ✓ on the
+  // chosen one. One tap switches, persists and syncs the settings selects.
+  // Provider switching itself lives in settings («اختار ده ✓»). Manual only:
+  // provider auto-switch stays OFF unless the user turns it on.
+  var pickerNoteText = '';
+  function dedupeModels(list) {
+    var seen = {}, out = [];
+    (list || []).forEach(function (m) {
+      m = String(m || '').replace(/^models\//, '').trim();
+      if (!m || seen[m]) return;
+      seen[m] = true;
+      out.push(m);
+    });
+    return out;
+  }
+  function versionItem(providerId, model, selected, onPick) {
+    var b = document.createElement('button');
+    b.className = 'pickerItem' + (selected ? ' selected' : '');
+    b.setAttribute('data-model', model);
+    var check = document.createElement('span');
+    check.className = 'check';
+    check.textContent = selected ? '✓' : '';
+    var body = document.createElement('span');
+    body.className = 'pbody';
+    var name = document.createElement('span'); name.className = 'pmodel';
+    name.style.display = 'block'; name.style.fontSize = '14px';
+    name.style.color = '#eaf2ff'; name.style.fontWeight = '700';
+    name.textContent = model;
+    var desc = document.createElement('span'); desc.className = 'pdesc';
+    desc.style.display = 'block';
+    desc.textContent = P.modelDescAr(providerId, model);
+    body.appendChild(name); body.appendChild(desc);
+    b.appendChild(check); b.appendChild(body);
+    b.addEventListener('click', onPick);
+    return b;
+  }
+  function pickerGroupTitle(text) {
+    var h = document.createElement('div');
+    h.className = 'pickerGroup';
+    h.textContent = text;
+    return h;
+  }
+  // kind: 'live' | 'typed' (Gemini) | 'model' (other providers).
+  function switchVersion(kind, model) {
+    var id = currentProviderId();
+    if (kind === 'live') {
+      settings.models.gemini = model;
+      settings.manualModels.gemini = '';
+      if ($('manual-gemini')) $('manual-gemini').value = '';
+      if (talking) stopTalking();
+    } else if (kind === 'typed') {
+      settings.typedModels.gemini = model;
+      settings.geminiTypedManual = '';
+      if ($('manual-gemini-typed')) $('manual-gemini-typed').value = '';
+    } else {
+      settings.models[id] = model;
+      settings.manualModels[id] = '';
+      if ($('manual-' + id)) $('manual-' + id).value = '';
+    }
+    persist();
+    fillModelSelect(id); // syncs the settings select(s) with the choice
+    $('picker').classList.remove('open');
+    refreshPicker();
+    bubble('النسخة المختارة دلوقتي: ' + model + ' — ' +
+      P.modelDescAr(id, model) + ' ✓ اتحفظت', 'sys');
+  }
   function refreshPicker() {
     var prov = P.providerById(currentProviderId());
     $('curProviderName').textContent = prov.name;
     $('curModeLabel').textContent = P.modeLabelOf(prov);
     $('curModelName').textContent =
-      (prov.id === 'gemini' ? modelOf('gemini') + ' · كتابة: ' + typedModelOf('gemini')
-                            : modelOf(prov.id)) || 'اختار موديل من الإعدادات';
+      (prov.id === 'gemini'
+        ? '🎙 ' + modelOf('gemini') + ' · ✍ ' + typedModelOf('gemini')
+        : modelOf(prov.id)) || 'اختار نسخة من الإعدادات';
     $('autoSwitch').checked = !!settings.autoSwitch;
     $('autoSwitchSettings').checked = !!settings.autoSwitch;
+    if ($('autoReadSettings')) $('autoReadSettings').checked = !!settings.autoRead;
+    $('pickerTitle').textContent = 'نسخ ' + prov.name;
+    var discovered = settings.discovered[prov.id] || [];
+    $('pickerNote').textContent = pickerNoteText ||
+      ('الحالة: ' + P.providerStatusLabel(statusOf(prov.id), hasKey(prov.id)) +
+       (!hasKey(prov.id) ? ' — حط مفتاح ' + prov.name + ' في الإعدادات عشان تظهر كل النسخ المتاحة لمفتاحك'
+        : !discovered.length ? ' — دوس «اختبر الاتصال» في الإعدادات عشان تظهر كل النسخ المتاحة لمفتاحك، ودي النسخ الافتراضية دلوقتي'
+        : ''));
     var list = $('pickerList');
     list.innerHTML = '';
-    P.PROVIDERS.forEach(function (pr) {
-      var b = document.createElement('button');
-      b.className = 'pickerItem' + (pr.id === currentProviderId() ? ' selected' : '');
-      b.setAttribute('data-provider', pr.id);
-      var check = document.createElement('span');
-      check.className = 'check';
-      check.textContent = pr.id === currentProviderId() ? '✓' : '';
-      var body = document.createElement('span');
-      body.className = 'pbody';
-      var name = document.createElement('span'); name.className = 'pname'; name.textContent = pr.name;
-      var mode = document.createElement('span'); mode.className = 'pmode';
-      mode.textContent = P.modeLabelOf(pr);
-      var desc = document.createElement('span'); desc.className = 'pdesc'; desc.style.display = 'block';
-      desc.textContent = pr.desc;
-      var model = document.createElement('span'); model.className = 'pmodel'; model.style.display = 'block';
-      model.textContent = pr.id === 'gemini'
-        ? modelOf('gemini') + ' · ' + typedModelOf('gemini') : modelOf(pr.id);
-      var status = document.createElement('span'); status.className = 'pstatus';
-      status.textContent = 'الحالة: ' + P.providerStatusLabel(statusOf(pr.id), hasKey(pr.id));
-      body.appendChild(name); body.appendChild(mode); body.appendChild(desc);
-      body.appendChild(model); body.appendChild(status);
-      if (!hasKey(pr.id)) {
-        var nk = document.createElement('span'); nk.className = 'nokey'; nk.style.display = 'block';
-        nk.textContent = 'مفيش مفتاح محفوظ — حطه من الإعدادات';
-        body.appendChild(nk);
-      }
-      b.appendChild(check); b.appendChild(body);
-      b.addEventListener('click', function () { selectProvider(pr.id, true); });
-      list.appendChild(b);
-    });
+    if (prov.id === 'gemini') {
+      list.appendChild(pickerGroupTitle('🎙 نسخ الصوت الفوري Live'));
+      dedupeModels([modelOf('gemini')].concat(discovered, P.LIVE_MODELS))
+        .forEach(function (m) {
+          list.appendChild(versionItem('gemini', m, m === modelOf('gemini'),
+            function () { switchVersion('live', m); }));
+        });
+      list.appendChild(pickerGroupTitle('✍ نسخ الكتابة والصور والملفات'));
+      dedupeModels([typedModelOf('gemini')]
+          .concat(P.rankGeminiTypedModels(
+            (settings.discovered.geminiTyped || []).concat(P.GEMINI_TYPED_FALLBACKS))))
+        .forEach(function (m) {
+          list.appendChild(versionItem('gemini', m, m === typedModelOf('gemini'),
+            function () { switchVersion('typed', m); }));
+        });
+    } else {
+      dedupeModels([modelOf(prov.id), prov.defaultModel].concat(discovered))
+        .forEach(function (m) {
+          list.appendChild(versionItem(prov.id, m, m === modelOf(prov.id),
+            function () { switchVersion('model', m); }));
+        });
+    }
     refreshKeyStates();
     refreshAttachGate();
   }
@@ -175,35 +254,37 @@
     var sel = $('model-' + id);
     if (!sel) return;
     var prov = P.providerById(id);
-    var models = settings.discovered[id] && settings.discovered[id].length
-      ? settings.discovered[id]
-      : (id === 'gemini' ? P.LIVE_MODELS : (prov.defaultModel ? [prov.defaultModel] : []));
     var keep = settings.models[id] || prov.defaultModel;
+    // Keep the switcher/settings choice in the list even when the key's
+    // discovered list does not contain it yet, so collectFromDom() can never
+    // silently overwrite a one-tap version switch.
+    var models = dedupeModels([keep].concat(
+      settings.discovered[id] && settings.discovered[id].length
+        ? settings.discovered[id]
+        : (id === 'gemini' ? P.LIVE_MODELS : [prov.defaultModel])));
     sel.innerHTML = '';
     models.forEach(function (m) {
       var o = document.createElement('option');
       o.value = m; o.textContent = m;
       sel.appendChild(o);
     });
-    if (keep && models.indexOf(keep) !== -1) sel.value = keep;
-    else if (models.length) { sel.value = models[0]; settings.models[id] = models[0]; }
+    if (keep) { sel.value = keep; settings.models[id] = keep; }
     if (id === 'gemini') fillGeminiTypedSelect();
   }
   function fillGeminiTypedSelect() {
     var sel = $('model-gemini-typed');
     if (!sel) return;
-    var models = settings.discovered.geminiTyped && settings.discovered.geminiTyped.length
-      ? settings.discovered.geminiTyped
-      : [P.providerById('gemini').defaultTypedModel];
-    var keep = settings.typedModels.gemini || P.providerById('gemini').defaultTypedModel;
+    var keep = settings.typedModels.gemini || P.GEMINI_TYPED_DEFAULT;
+    var models = dedupeModels([keep].concat(P.rankGeminiTypedModels(
+      (settings.discovered.geminiTyped || []).concat(P.GEMINI_TYPED_FALLBACKS))));
     sel.innerHTML = '';
     models.forEach(function (m) {
       var o = document.createElement('option');
       o.value = m; o.textContent = m;
       sel.appendChild(o);
     });
-    if (models.indexOf(keep) !== -1) sel.value = keep;
-    else if (models.length) { sel.value = models[0]; settings.typedModels.gemini = models[0]; }
+    sel.value = keep;
+    settings.typedModels.gemini = keep;
   }
   function refreshKeyStates() {
     P.PROVIDERS.forEach(function (prov) {
@@ -312,6 +393,15 @@
           if (token && ++pages < 5) return next();
           settings.discovered.gemini = P.liveModelsFrom(all);
           settings.discovered.geminiTyped = P.geminiTypedModelsFrom(all);
+          // Auto-pick a working typed model from the key's list when the
+          // saved one is not offered to this key, or is the old default
+          // closed to new users. A manual entry is respected (the request
+          // chain falls back if it 404s).
+          var typedList = settings.discovered.geminiTyped;
+          if (typedList.length && !String(settings.geminiTypedManual || '').trim() &&
+              (typedList.indexOf(settings.typedModels.gemini) === -1 ||
+               settings.typedModels.gemini === P.GEMINI_OLD_TYPED_DEFAULT))
+            settings.typedModels.gemini = typedList[0];
           persist();
           fillModelSelect('gemini');
           refreshPicker();
@@ -354,29 +444,63 @@
         return false;
       });
     }
-    var url = P.providerModelsUrl(prov);
-    return http('GET', url, authHeaders(prov, key), '').then(function (res) {
-      if (res.error || res.status >= 400) {
-        var msg = P.formatProviderError(prov.name, res.status, res.error || res.body);
-        setStatusOf(id, 'fail', msg);
-        bubble('اختبار ' + prov.name + ' فشل ❌ ' + msg, 'sys');
-        return false;
-      }
-      var models = [];
-      try { models = P.modelsFromResponse(prov, JSON.parse(res.body)); } catch (e) {}
-      if (models.length) {
-        settings.discovered[id] = models;
-        if (!settings.models[id] || models.indexOf(settings.models[id]) === -1)
-          settings.models[id] = models[0];
-        persist();
-        fillModelSelect(id);
-      }
+    return fetchProviderModels(id, key).then(function (models) {
       setStatusOf(id, 'ok', models.length ? models.length + ' موديل متاح' : 'الاتصال شغال والقائمة فاضية');
       bubble('اتصال ' + prov.name + ' شغال ✅' +
         (models.length ? ' الموديلات المتاحة لمفتاحك (' + models.length + '): ' +
           models.slice(0, 12).join('، ') + (models.length > 12 ? '…' : '')
           : ' بس قائمة الموديلات فاضية — اكتب اسم موديل يدوياً'), 'sys');
       return true;
+    }).catch(function (err) {
+      var msg = (err && err.message) || String(err);
+      setStatusOf(id, 'fail', msg);
+      bubble('اختبار ' + prov.name + ' فشل ❌ ' + msg, 'sys');
+      return false;
+    });
+  }
+  // Fetch a provider's model list with the user's key, persist + populate.
+  // Throws an Error carrying the exact formatted provider error.
+  function fetchProviderModels(id, key) {
+    var prov = P.providerById(id);
+    if (id === 'gemini') return fetchGeminiLiveModels(key);
+    return http('GET', P.providerModelsUrl(prov), authHeaders(prov, key), '')
+      .then(function (res) {
+        if (res.error || res.status >= 400)
+          throw new Error(P.formatProviderError(prov.name, res.status, res.error || res.body));
+        var models = [];
+        try { models = P.modelsFromResponse(prov, JSON.parse(res.body)); } catch (e) {}
+        if (models.length) {
+          settings.discovered[id] = models;
+          if (!settings.models[id]) settings.models[id] = models[0];
+          persist();
+          fillModelSelect(id);
+          refreshPicker();
+        }
+        return models;
+      });
+  }
+  // Opening the version switcher with a saved key but no discovered list yet
+  // fetches the versions for that key in the background and re-renders.
+  var pickerFetching = false;
+  function refreshVersionsFromKey() {
+    var id = currentProviderId();
+    var have = id === 'gemini'
+      ? ((settings.discovered.gemini || []).length &&
+         (settings.discovered.geminiTyped || []).length)
+      : (settings.discovered[id] || []).length;
+    if (have || pickerFetching || !hasKey(id)) return;
+    pickerFetching = true;
+    pickerNoteText = 'بجيب النسخ المتاحة لمفتاحك…';
+    refreshPicker();
+    fetchProviderModels(id, keyOf(id)).then(function () {
+      pickerFetching = false;
+      pickerNoteText = '';
+      refreshPicker();
+    }).catch(function (err) {
+      pickerFetching = false;
+      pickerNoteText = 'مش قادرة أجيب نسخ مفتاحك دلوقتي: ' +
+        ((err && err.message) || err) + ' — ودي النسخ الافتراضية.';
+      refreshPicker();
     });
   }
   function restore() {
@@ -387,13 +511,45 @@
   }
 
   // ---- chat UI -------------------------------------------------------------
+  // Every text reply bubble carries a 🔊 read-aloud button under the text
+  // (device voice); while it speaks the button becomes ⏹ stop. The text
+  // lives in its own span so streaming appends and history never include
+  // the button label.
   function bubble(text, cls) {
     var d = document.createElement('div');
     d.className = 'bubble ' + cls;
-    d.textContent = text;
+    var span = document.createElement('span');
+    span.className = 'bubbleText';
+    span.textContent = text;
+    d.appendChild(span);
+    if (cls === 'noni') {
+      var btn = document.createElement('button');
+      btn.className = 'readBtn';
+      btn.textContent = '🔊 اسمع الرد';
+      btn.setAttribute('aria-label', 'اقرأ الرد بصوت الجهاز');
+      btn.addEventListener('click', function () {
+        speakDevice(bubbleTextOf(d), btn);
+      });
+      d.appendChild(btn);
+    }
     $('chat').appendChild(d);
     $('chat').scrollTop = $('chat').scrollHeight;
     return d;
+  }
+  function bubbleTextOf(d) {
+    if (!d) return '';
+    var span = d.querySelector ? d.querySelector('.bubbleText') : null;
+    return span ? span.textContent : d.textContent;
+  }
+  function appendBubbleText(d, chunk) {
+    if (!d) return;
+    var span = d.querySelector ? d.querySelector('.bubbleText') : null;
+    if (span) span.textContent += chunk;
+    else d.textContent += chunk;
+    $('chat').scrollTop = $('chat').scrollHeight;
+  }
+  function readBtnOf(d) {
+    return d && d.querySelector ? d.querySelector('.readBtn') : null;
   }
   function setStatus(text, orbClass) {
     $('status').textContent = text;
@@ -431,18 +587,115 @@
     playSources = [];
     nextPlayTime = 0;
   }
-  function speakDevice(text) {
+  // ---- device-voice read-aloud (🔊 button + auto-read) ----------------------
+  // Robust voice choice: exact ar-EG/en-US first, then any ar/en voice,
+  // preferring on-device voices; refreshed on onvoiceschanged because
+  // Android WebView often returns an empty list on first ask. Long replies
+  // are spoken in sentence chunks (utterance length limits), and the
+  // speaking bubble's button turns into ⏹ stop.
+  var ttsVoices = [];
+  var ttsBtn = null;        // button of the bubble currently being read
+  var ttsQueue = [];        // remaining sentence chunks
+  var ttsLang = 'ar-EG';
+  var ttsWarned = false;
+  function refreshTtsVoices() {
     try {
-      var u = new SpeechSynthesisUtterance(text);
-      u.lang = language() === 'en' ? 'en-US' : 'ar-EG';
-      var voices = speechSynthesis.getVoices();
-      var match = voices.filter(function (v) {
-        return v.lang && v.lang.toLowerCase().indexOf(u.lang.slice(0, 2)) === 0;
-      })[0];
-      if (match) u.voice = match;
-      speechSynthesis.cancel();
-      speechSynthesis.speak(u);
-    } catch (e) { /* text bubble already shown */ }
+      if (window.speechSynthesis) ttsVoices = speechSynthesis.getVoices() || [];
+    } catch (e) { ttsVoices = []; }
+    return ttsVoices;
+  }
+  if (window.speechSynthesis) {
+    refreshTtsVoices();
+    try {
+      speechSynthesis.onvoiceschanged = function () { refreshTtsVoices(); };
+    } catch (e) {}
+  }
+  function pickTtsVoice(lang) {
+    var voices = ttsVoices.length ? ttsVoices : refreshTtsVoices();
+    var prefix = lang.slice(0, 2).toLowerCase();
+    var exact = lang.toLowerCase();
+    var tiers = [
+      function (v) { return v.lang && v.lang.toLowerCase().replace('_', '-') === exact && v.localService; },
+      function (v) { return v.lang && v.lang.toLowerCase().replace('_', '-') === exact; },
+      function (v) { return v.lang && v.lang.toLowerCase().indexOf(prefix) === 0 && v.localService; },
+      function (v) { return v.lang && v.lang.toLowerCase().indexOf(prefix) === 0; }
+    ];
+    for (var i = 0; i < tiers.length; i++) {
+      var hit = voices.filter(tiers[i])[0];
+      if (hit) return hit;
+    }
+    return null;
+  }
+  function ttsLangOf(text) {
+    var arabic = (String(text).match(/[\u0600-\u06FF]/g) || []).length;
+    var latin = (String(text).match(/[A-Za-z]/g) || []).length;
+    if (arabic || latin) return arabic >= latin ? 'ar-EG' : 'en-US';
+    return language() === 'en' ? 'en-US' : 'ar-EG';
+  }
+  function ttsChunks(text) {
+    var clean = String(text || '')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/[#`>_]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!clean) return [];
+    var parts = clean.match(/[^.!؟?\n]+[.!؟?]?/g) || [clean];
+    var out = [], cur = '';
+    parts.forEach(function (part) {
+      part = part.trim();
+      if (!part) return;
+      while (part.length > 180) {
+        if (cur) { out.push(cur); cur = ''; }
+        out.push(part.slice(0, 180));
+        part = part.slice(180);
+      }
+      if ((cur + ' ' + part).trim().length > 180) { out.push(cur); cur = part; }
+      else cur = (cur + ' ' + part).trim();
+    });
+    if (cur) out.push(cur);
+    return out;
+  }
+  function resetTtsBtn() {
+    if (ttsBtn) ttsBtn.textContent = '🔊 اسمع الرد';
+    ttsBtn = null;
+    ttsQueue = [];
+  }
+  function stopSpeaking() {
+    try { if (window.speechSynthesis) speechSynthesis.cancel(); } catch (e) {}
+    resetTtsBtn();
+  }
+  function speakNextChunk() {
+    if (!ttsQueue.length) { resetTtsBtn(); return; }
+    var u = new SpeechSynthesisUtterance(ttsQueue.shift());
+    u.lang = ttsLang;
+    var voice = pickTtsVoice(ttsLang);
+    if (voice) u.voice = voice;
+    u.onend = function () { if (ttsBtn || ttsQueue.length) speakNextChunk(); };
+    u.onerror = function () { resetTtsBtn(); };
+    speechSynthesis.speak(u);
+  }
+  // btn (optional) is the bubble's 🔊 button: tapping it again stops.
+  function speakDevice(text, btn) {
+    if (btn && btn === ttsBtn) { stopSpeaking(); return; }
+    if (!window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') {
+      if (!ttsWarned) {
+        ttsWarned = true;
+        bubble('صوت الجهاز مش متاح في المتصفح الداخلي ده، فالرد هيظهر مكتوب بس. ' +
+          'اتأكد إن خدمة تحويل النص لكلام مفعّلة في إعدادات الموبايل.', 'sys');
+      }
+      return;
+    }
+    var chunks = ttsChunks(text);
+    if (!chunks.length) return;
+    stopSpeaking();
+    ttsLang = ttsLangOf(text);
+    ttsQueue = chunks;
+    ttsBtn = btn || null;
+    if (ttsBtn) ttsBtn.textContent = '⏹ وقّف الصوت';
+    // Voices may still be loading: ask once more, then speak either way —
+    // the utterance lang alone lets the engine choose its Arabic/English voice.
+    refreshTtsVoices();
+    try { speakNextChunk(); } catch (e) { resetTtsBtn(); }
   }
 
   // ---- microphone capture (100ms batched PCM) ------------------------------
@@ -662,12 +915,12 @@
     if (sc.interrupted) stopPlayback();
     if (sc.inputTranscription && sc.inputTranscription.text) {
       if (!pendingUserBubble) pendingUserBubble = bubble('', 'me');
-      pendingUserBubble.textContent += sc.inputTranscription.text;
+      appendBubbleText(pendingUserBubble, sc.inputTranscription.text);
       $('chat').scrollTop = $('chat').scrollHeight;
     }
     if (sc.outputTranscription && sc.outputTranscription.text) {
       if (!pendingNoniBubble) pendingNoniBubble = bubble('', 'noni');
-      pendingNoniBubble.textContent += sc.outputTranscription.text;
+      appendBubbleText(pendingNoniBubble, sc.outputTranscription.text);
       $('chat').scrollTop = $('chat').scrollHeight;
     }
     var parts = (sc.modelTurn && sc.modelTurn.parts) || [];
@@ -675,14 +928,14 @@
       if (part.inlineData && part.inlineData.data) playPcm24k(part.inlineData.data);
       if (part.text) {
         if (!pendingNoniBubble) pendingNoniBubble = bubble('', 'noni');
-        pendingNoniBubble.textContent += part.text;
+        appendBubbleText(pendingNoniBubble, part.text);
       }
     });
     if (sc.turnComplete) {
-      if (pendingUserBubble && pendingUserBubble.textContent)
-        history.push({ role: 'user', content: pendingUserBubble.textContent });
-      if (pendingNoniBubble && pendingNoniBubble.textContent)
-        history.push({ role: 'assistant', content: pendingNoniBubble.textContent });
+      if (pendingUserBubble && bubbleTextOf(pendingUserBubble))
+        history.push({ role: 'user', content: bubbleTextOf(pendingUserBubble) });
+      if (pendingNoniBubble && bubbleTextOf(pendingNoniBubble))
+        history.push({ role: 'assistant', content: bubbleTextOf(pendingNoniBubble) });
       pendingUserBubble = null;
       pendingNoniBubble = null;
     }
@@ -702,7 +955,7 @@
   $('talkBtn').addEventListener('click', function () {
     if (talking) { stopTalking(); return; }
     if (currentProviderId() !== 'gemini') {
-      bubble('🎙 الصوت الفوري على Gemini بس — اختار Gemini من قائمة النماذج أو اكتب تحت (✍ كتابة + صوت الجهاز).', 'sys');
+      bubble('🎙 الصوت الفوري على Gemini بس — اختار Gemini من الإعدادات («اختار ده ✓») أو اكتب تحت (✍ كتابة + صوت الجهاز).', 'sys');
       return;
     }
     saveSettingsLocal();
@@ -828,8 +1081,80 @@
   });
   $('attachRemove').addEventListener('click', clearAttachment);
 
+  // ---- Gemini typed request with working-model fallback (0.1.9) -----------
+  // Typed chat, dictation, image, video and PDF all go through here: pick
+  // from the key's own /models list, and on 404 / model-unavailable (e.g.
+  // gemini-2.5-flash closed to new users) try the next ranked model instead
+  // of failing. The model that works is persisted as the chosen typed model.
+  // Auth/quota/bad-request errors stop immediately with the exact message.
+  var geminiTypedListFetchedAt = 0;
+  function ensureGeminiTypedList(key) {
+    if ((settings.discovered.geminiTyped || []).length) return Promise.resolve();
+    if (Date.now() - geminiTypedListFetchedAt < 5 * 60 * 1000)
+      return Promise.resolve();
+    geminiTypedListFetchedAt = Date.now();
+    return fetchGeminiLiveModels(key).catch(function () { return null; });
+  }
+  function geminiTypedRequest(body) {
+    var prov = P.providerById('gemini');
+    var key = keyOf('gemini');
+    return ensureGeminiTypedList(key).then(function () {
+      var manual = String(settings.geminiTypedManual || '').trim()
+        .replace(/^models\//, '');
+      var current = typedModelOf('gemini');
+      var discovered = settings.discovered.geminiTyped || [];
+      // Auto-pick: a saved model the key does not offer is skipped up front
+      // in favour of the best ranked model from the key's list.
+      var start = (!manual && discovered.length &&
+                   discovered.indexOf(current) === -1) ? discovered[0] : current;
+      var chain = P.geminiTypedFallbackChain(start, discovered);
+      var tried = [];
+      function attempt(i, lastErr) {
+        if (i >= chain.length) {
+          var all = new Error('كل موديلات Gemini للكتابة اللي جربتها مش متاحة لمفتاحك (' +
+            tried.join('، ') + '). ' +
+            (lastErr ? lastErr.message : 'اتأكد من المفتاح والإنترنت.'));
+          if (lastErr) { all.status = lastErr.status; all.quota = lastErr.quota; }
+          throw all;
+        }
+        var model = chain[i];
+        tried.push(model);
+        return http('POST', P.chatUrl(prov, model), authHeaders(prov, key), body)
+          .then(function (res) {
+            if (res.error || res.status >= 400) {
+              var err = new Error(P.formatProviderError(
+                'Gemini', res.status, res.error || res.body));
+              err.status = res.status;
+              err.quota = P.isQuotaFailure(res.status, res.body);
+              if (P.isModelUnavailableError(res.status, res.error || res.body))
+                return attempt(i + 1, err);
+              throw err;
+            }
+            var text = '';
+            try { text = P.geminiText(JSON.parse(res.body)); } catch (e) {}
+            if (model !== current) {
+              settings.typedModels.gemini = model;
+              if (manual && manual !== model) {
+                settings.geminiTypedManual = '';
+                if ($('manual-gemini-typed')) $('manual-gemini-typed').value = '';
+              }
+              persist();
+              fillModelSelect('gemini');
+              refreshPicker();
+              bubble('موديل الكتابة ' + current + ' مش متاح لمفتاحك، ' +
+                'بدّلت تلقائياً لـ' + model + ' وحفظته ✓', 'sys');
+            }
+            return { text: text, model: model };
+          });
+      }
+      return attempt(0, null);
+    });
+  }
+
   // ---- dictation 🎤 + audio transcription (Gemini, same key) ---------------
   var dictating = false, dictationChunks = [], dictationTimer = null;
+  var dictationPeak = 0, dictationStartedAt = 0, dictationTickTimer = null;
+  var DICTATION_SILENCE_PEAK = 0.03; // same floor as the mic test's 🔴
   function transcribeAudio(mime, dataBase64, label) {
     var key = keyOf('gemini');
     if (!key) {
@@ -838,42 +1163,52 @@
       return Promise.resolve(null);
     }
     setStatus('بفرّغ الصوت لنص…');
-    var url = P.chatUrl(P.providerById('gemini'), typedModelOf('gemini'));
-    return http('POST', url, authHeaders(P.providerById('gemini'), key),
-      P.transcriptionBody(mime, dataBase64, language())).then(function (res) {
-      if (res.error || res.status >= 400) {
-        bubble('تفريغ ' + label + ' فشل ❌ ' +
-          P.formatProviderError('Gemini', res.status, res.error || res.body), 'sys');
-        setStatus('جاهزة');
-        return null;
-      }
-      var text = '';
-      try { text = P.geminiText(JSON.parse(res.body)); } catch (e) {}
+    return geminiTypedRequest(
+      P.transcriptionBody(mime, dataBase64, language())).then(function (r) {
+      var text = r.text;
       if (!text) {
-        bubble('تفريغ ' + label + ' رجع فاضي — مفيش كلام واضح في الصوت غالباً.', 'sys');
+        bubble('تفريغ ' + label + ' رجع فاضي — مفيش كلام واضح في الصوت غالباً. ' +
+          'قرّب الموبايل واتكلم بصوت واضح وجرب تاني.', 'sys');
         setStatus('جاهزة');
         return null;
       }
+      // Insert into the writing box for review — never auto-sent.
       var box = $('textInput');
       box.value = (box.value.trim() ? box.value.trim() + ' ' : '') + text;
       box.focus();
       bubble('اتفرّغ ' + label + ' وحطيته في خانة الكتابة — راجعه ودوس «ابعت» بنفسك.', 'sys');
       setStatus('جاهزة');
       return text;
+    }).catch(function (err) {
+      bubble('تفريغ ' + label + ' فشل ❌ ' + ((err && err.message) || err), 'sys');
+      setStatus('جاهزة');
+      return null;
     });
   }
   function stopDictation(send) {
     if (!dictating) return;
     dictating = false;
     clearTimeout(dictationTimer);
+    clearInterval(dictationTickTimer);
+    dictationTickTimer = null;
     $('dictateBtn').classList.remove('on');
     $('dictateBtn').textContent = '🎤';
-    stopCapture(); // flush appends the final chunk
+    stopCapture(); // flush appends the final chunk (and updates the peak)
     var chunks = dictationChunks;
+    var peak = dictationPeak;
     dictationChunks = [];
+    dictationPeak = 0;
     if (!send) { setStatus('جاهزة'); return; }
-    if (!chunks.length) {
-      bubble('مفيش صوت اتسجل — دوس 🎤 واتكلم وبعدين دوسه تاني للإيقاف.', 'sys');
+    if (!chunks.length || chunks.length < 3) {
+      bubble('🔴 التسجيل قصير جداً أو مفيش صوت اتسجل — دوس 🎤 واتكلم جملة كاملة ' +
+        'وبعدين دوس ⏹ وقّف. ما اتبعتش حاجة.', 'sys');
+      setStatus('جاهزة');
+      return;
+    }
+    if (peak < DICTATION_SILENCE_PEAK) {
+      bubble('🔴 ما سمعتش صوت واضح في الإملاء — مستوى الصوت كان صمت/واطي جداً ' +
+        '(أعلى مستوى وصل ' + Math.round(peak * 100) + '%). قرّب الموبايل من بُقك، ' +
+        'اتأكد إن الميك مش مكتوم، واتكلم بصوت واضح ودوس 🎤 وجرب تاني. ما اتبعتش حاجة.', 'sys');
       setStatus('جاهزة');
       return;
     }
@@ -892,20 +1227,34 @@
     saveSettingsLocal();
     dictating = true;
     dictationChunks = [];
+    dictationPeak = 0;
     $('dictateBtn').classList.add('on');
-    $('dictateBtn').textContent = '⏹';
-    setStatus('بسجل الإملاء… اتكلم ودوس ⏹ لما تخلص', 'listening');
-    startCapture(function (base64) { dictationChunks.push(base64); })
-      .then(function () {
-        dictationTimer = setTimeout(function () { stopDictation(true); }, 60000);
-      })
-      .catch(function (err) {
-        dictating = false;
-        $('dictateBtn').classList.remove('on');
-        $('dictateBtn').textContent = '🎤';
-        bubble(micErrorText(err), 'sys');
-        setStatus('جاهزة');
-      });
+    $('dictateBtn').textContent = '⏹ وقّف';
+    setStatus('🔴 بسجل الإملاء… اتكلم، وشريط مستوى الصوت بيتحرك مع صوتك، ودوس ⏹ وقّف لما تخلص', 'listening');
+    startCapture(function (base64) {
+      dictationChunks.push(base64);
+      try {
+        dictationPeak = Math.max(dictationPeak,
+          P.levelOf(P.pcm16Base64ToFloat32(base64)));
+      } catch (e) {}
+    }).then(function () {
+      dictationStartedAt = Date.now();
+      dictationTimer = setTimeout(function () { stopDictation(true); }, 60000);
+      dictationTickTimer = setInterval(function () {
+        if (!dictating) return;
+        var secs = Math.floor((Date.now() - dictationStartedAt) / 1000);
+        setStatus('🔴 بسجل الإملاء… ' + secs + ' ثانية — اتكلم ودوس ⏹ وقّف لما تخلص ' +
+          '(أعلى مستوى صوت: ' + Math.round(dictationPeak * 100) + '%)', 'listening');
+      }, 500);
+    }).catch(function (err) {
+      dictating = false;
+      clearInterval(dictationTickTimer);
+      dictationTickTimer = null;
+      $('dictateBtn').classList.remove('on');
+      $('dictateBtn').textContent = '🎤';
+      bubble(micErrorText(err), 'sys');
+      setStatus('جاهزة');
+    });
   });
 
   // ---- typed chat (request lock + history rollback) ------------------------
@@ -936,10 +1285,25 @@
         e3.noKey = true; e3.gate = true; return Promise.reject(e3);
       }
     }
+    if (id === 'gemini') {
+      // Typed/image/video/PDF: working-model chain from the key's list.
+      return geminiTypedRequest(
+        P.geminiBody(history, { language: language(), attachment: att })
+      ).then(function (r) {
+        if (!r.text) {
+          var emptyG = new Error(P.emptyReplyError('Gemini'));
+          setStatusOf(id, 'fail', emptyG.message);
+          throw emptyG;
+        }
+        setStatusOf(id, 'ok', 'آخر رد مكتوب نجح على ' + r.model);
+        return r.text;
+      }).catch(function (err) {
+        setStatusOf(id, 'fail', (err && err.message) || String(err));
+        throw err;
+      });
+    }
     var url = P.chatUrl(prov, model);
-    var body = id === 'gemini'
-      ? P.geminiBody(history, { language: language(), attachment: att })
-      : P.openAiBody(model, history, { language: language(), attachment: att });
+    var body = P.openAiBody(model, history, { language: language(), attachment: att });
     return http('POST', url, authHeaders(prov, key), body).then(function (res) {
       if (res.error || res.status >= 400) {
         var err = new Error(P.formatProviderError(prov.name, res.status, res.error || res.body));
@@ -951,7 +1315,7 @@
       var reply = '';
       try {
         var data = JSON.parse(res.body);
-        reply = id === 'gemini' ? P.geminiText(data) : P.openAiText(data);
+        reply = P.openAiText(data);
       } catch (e) {}
       if (!reply) {
         var empty = new Error(P.emptyReplyError(prov.name));
@@ -1022,9 +1386,11 @@
         refreshPicker();
         bubble('بدّلت تلقائياً إلى ' + prov.name + ' (' + typedModelOf(id) + ') ✅', 'sys');
       }
-      bubble(reply, 'noni');
+      var replyBubble = bubble(reply, 'noni');
       history.push({ role: 'assistant', content: reply });
-      speakDevice(reply);
+      // Auto-read typed replies with the device voice (ON by default);
+      // the 🔊 button under the bubble replays/stops either way.
+      if (settings.autoRead) speakDevice(reply, readBtnOf(replyBubble));
       setStatus('جاهزة');
       setPending(false);
     }).catch(function (err) {
@@ -1045,9 +1411,10 @@
 
   // ---- settings / picker actions ------------------------------------------
   $('modelPickerBtn').addEventListener('click', function () {
-    collectFromDom(); persist(); refreshPicker();
+    collectFromDom(); persist(); pickerNoteText = ''; refreshPicker();
     $('picker').classList.add('open');
     $('picker').scrollTop = 0;
+    refreshVersionsFromKey();
   });
   $('closePicker').addEventListener('click', function () {
     $('picker').classList.remove('open');
@@ -1055,6 +1422,14 @@
   $('autoSwitch').addEventListener('change', function () { setAutoSwitch($('autoSwitch').checked); });
   $('autoSwitchSettings').addEventListener('change', function () {
     setAutoSwitch($('autoSwitchSettings').checked);
+  });
+  $('autoReadSettings').addEventListener('change', function () {
+    settings.autoRead = !!$('autoReadSettings').checked;
+    persist();
+    if (!settings.autoRead) stopSpeaking();
+    bubble(settings.autoRead
+      ? '🔊 القراءة التلقائية اشتغلت: كل رد مكتوب هيتقال بصوت الجهاز.'
+      : 'القراءة التلقائية اتقفلت: الردود هتظهر مكتوبة، وزرار 🔊 تحت كل رد يشغّلها وقت ما تحب.', 'sys');
   });
   $('settingsBtn').addEventListener('click', function () {
     $('settings').classList.toggle('open');
@@ -1071,7 +1446,7 @@
   function exitApp() {
     if (dictating) stopDictation(false);
     stopTalking();
-    try { speechSynthesis.cancel(); } catch (e) {}
+    stopSpeaking();
     if (bridge) bridge.exitApp();
   }
   $('exitBtn').addEventListener('click', exitApp);
@@ -1136,12 +1511,13 @@
 
   // Android back button: close open sheet/menu first; native decides the rest.
   window.__handleBack = function () {
-    if ($('attachMenu').classList.contains('open')) {
-      $('attachMenu').classList.remove('open');
-      return true;
-    }
+    // The version switcher closes first, then the attach menu, then settings.
     if ($('picker').classList.contains('open')) {
       $('picker').classList.remove('open');
+      return true;
+    }
+    if ($('attachMenu').classList.contains('open')) {
+      $('attachMenu').classList.remove('open');
       return true;
     }
     if ($('settings').classList.contains('open')) {

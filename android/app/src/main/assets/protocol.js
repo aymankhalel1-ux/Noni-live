@@ -5,6 +5,9 @@
 // 0.1.8 final provider list (working free-key only): gemini, groq, openrouter
 // (:free), mistral, cerebras, nvidia, qwen. Claude/OpenAI/DeepSeek/GitHub were
 // removed; a saved selection of a removed provider falls back to gemini.
+// 0.1.9: gemini-2.5-flash is closed to new users (404 suggests
+// gemini-3.5-flash-lite), so the typed default moved and typed requests pick
+// a working model from the key's own /models list with a fallback chain.
 (function (global) {
   'use strict';
 
@@ -213,25 +216,113 @@
     });
   }
 
-  // Typed/vision Gemini models from the same /models list: generateContent,
-  // excluding Live/TTS/embedding/image-only variants.
+  // ---- Gemini typed/vision model picking (0.1.9) ---------------------------
+  // gemini-2.5-flash is closed to new users: generateContent answers 404 and
+  // suggests gemini-3.5-flash-lite. So the typed default is 3.5-flash-lite and
+  // requests auto-pick from the key's own /models list, trying the next model
+  // on 404 / model-unavailable instead of failing the reply.
+  var GEMINI_TYPED_DEFAULT = 'gemini-3.5-flash-lite';
+  var GEMINI_OLD_TYPED_DEFAULT = 'gemini-2.5-flash'; // closed to new users
+  // Static last-resort chain when the key's list cannot be fetched. A name the
+  // key cannot use just answers 404 and the chain moves on.
+  var GEMINI_TYPED_FALLBACKS = [
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+    'gemini-2.5-flash-lite',
+    'gemini-2.5-flash',
+    'gemini-2.0-flash',
+    'gemini-2.0-flash-lite'
+  ];
+
+  function geminiModelName(m) {
+    var name = typeof m === 'string' ? m : ((m && (m.name || m.id)) || '');
+    return String(name).replace(/^models\//, '').trim();
+  }
+  // A typed/vision candidate: generateContent-capable Gemini text model,
+  // never Live/native-audio/TTS/embedding/image/video-generation variants.
+  function isGeminiTypedModel(m) {
+    var name = geminiModelName(m);
+    if (!/^gemini-/.test(name)) return false;
+    if (/live|native-audio|tts|embedding|imagen|veo|translate|transcribe|robotics|image-generation/.test(name))
+      return false;
+    var methods = (m && typeof m === 'object' && m.supportedGenerationMethods) || [];
+    if (methods.length && methods.indexOf('generateContent') === -1) return false;
+    return true;
+  }
+  function geminiVersionOf(name) {
+    var hit = /^gemini-(\d+)(?:\.(\d+))?/.exec(name);
+    if (!hit) return 0;
+    return parseInt(hit[1], 10) * 100 + parseInt(hit[2] || '0', 10);
+  }
+  // Lower is better: 3.5-flash-lite, then newer flash-lite, then flash, then
+  // other stable models; pro, then preview/exp last (they can vanish or be
+  // closed to a key without notice). Newer version wins inside a tier, and a
+  // plain alias beats a dated snapshot of the same model.
+  function geminiTypedModelRank(name) {
+    name = geminiModelName(name);
+    if (name === GEMINI_TYPED_DEFAULT) return -10000;
+    var tier;
+    if (/-flash-lite\b/.test(name) || /-flash-lite-/.test(name)) tier = 1;
+    else if (/-flash\b/.test(name) || /-flash-/.test(name)) tier = 2;
+    else if (/-pro\b/.test(name) || /-pro-/.test(name)) tier = 4;
+    else tier = 3;
+    if (/preview|-exp\b|-exp-/.test(name)) tier = 5;
+    var dated = /-\d{2}-\d{4}$|-\d{3}$/.test(name) ? 1 : 0;
+    return tier * 10000 - geminiVersionOf(name) * 10 + dated;
+  }
+  function rankGeminiTypedModels(list) {
+    var seen = {}, out = [];
+    (list || []).forEach(function (m) {
+      var name = geminiModelName(m);
+      if (!name || seen[name] || !isGeminiTypedModel(m)) return;
+      seen[name] = true;
+      out.push(name);
+    });
+    return out.sort(function (a, b) {
+      var d = geminiTypedModelRank(a) - geminiTypedModelRank(b);
+      if (d) return d;
+      if (a.length !== b.length) return a.length - b.length;
+      return a < b ? -1 : (a > b ? 1 : 0);
+    });
+  }
+  // Typed/vision Gemini models from the key's /models list, best first.
   function geminiTypedModelsFrom(listResponse) {
     var models = Array.isArray(listResponse) ? listResponse
       : ((listResponse && listResponse.models) || []);
-    var found = [];
-    models.forEach(function (m) {
-      var name = String(m.name || '').replace(/^models\//, '');
-      var methods = m.supportedGenerationMethods || [];
-      if (methods.length && methods.indexOf('generateContent') === -1) return;
-      if (!/^gemini-/.test(name)) return;
-      if (/live|native-audio|tts|embedding|imagen|veo|translate|transcribe|robotics|image-generation/.test(name)) return;
-      if (found.indexOf(name) === -1) found.push(name);
-    });
-    // Flash first (free-tier friendly), then the rest as listed.
-    return found.sort(function (a, b) {
-      var fa = /flash/.test(a) ? 0 : 1, fb = /flash/.test(b) ? 0 : 1;
-      return fa - fb;
-    });
+    return rankGeminiTypedModels(models);
+  }
+  // Best working typed model in a /models response (or name list), or ''.
+  function pickGeminiTypedModel(listOrResponse) {
+    var ranked = Array.isArray(listOrResponse)
+      ? rankGeminiTypedModels(listOrResponse)
+      : geminiTypedModelsFrom(listOrResponse);
+    return ranked.length ? ranked[0] : '';
+  }
+  // Ordered chain to try for one typed request: the current/manual choice
+  // first (manual switching is respected), then the key's ranked models, then
+  // the static fallbacks — deduped. `discovered` is the ranked name list from
+  // the key (may be empty when the list could not be fetched).
+  function geminiTypedFallbackChain(current, discovered) {
+    var seen = {}, out = [];
+    // Rank the union so a stable static fallback still beats a preview/exp
+    // model that merely appeared in the key's list.
+    [current].concat(rankGeminiTypedModels(
+        (discovered || []).concat(GEMINI_TYPED_FALLBACKS)))
+      .forEach(function (m) {
+        var name = geminiModelName(m);
+        if (!name || seen[name]) return;
+        seen[name] = true;
+        out.push(name);
+      });
+    return out;
+  }
+  // 404 / "model unavailable" failures move to the next model in the chain;
+  // auth, quota and bad-request failures do not (another model won't fix them).
+  function isModelUnavailableError(status, body) {
+    if (status === 404) return true;
+    var text = providerErrorMessage(body);
+    return /not found|does not exist|unknown model|model[^.]*not (available|supported)|no longer available|closed to new users|not available to (new )?users|unsupported model/i
+      .test(text);
   }
 
   // ---- provider registry (final free-key list) ----------------------------
@@ -246,7 +337,7 @@
       desc: '🎙 صوت فوري Live — تكلم وترد بصوتها على طول، والكتابة والصور بنفس المفتاح',
       baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
       keyUrl: 'https://aistudio.google.com/apikey',
-      defaultModel: LIVE_MODELS[0], defaultTypedModel: 'gemini-2.5-flash' },
+      defaultModel: LIVE_MODELS[0], defaultTypedModel: GEMINI_TYPED_DEFAULT },
     { id: 'groq', name: 'Groq', kind: 'openai', modeLabel: MODE_TYPED,
       desc: '✍ كتابة + صوت الجهاز — سريع جداً وموديلات مجانية',
       baseUrl: 'https://api.groq.com/openai/v1',
@@ -289,6 +380,51 @@
   function modeLabelOf(providerOrId) {
     var p = typeof providerOrId === 'string' ? providerById(providerOrId) : providerOrId;
     return (p && p.modeLabel) || MODE_TYPED;
+  }
+
+  // Plain-Arabic description of one model version, for the top version
+  // switcher. Heuristic by name; always honest about the mode (🎙 Live voice
+  // is Gemini-only, everything else is ✍ text + device voice).
+  function modelDescAr(providerId, model) {
+    var m = String(model || '').toLowerCase();
+    if (!m) return MODE_TYPED;
+    if (providerId === 'gemini' && /live|native-audio/.test(m))
+      return '🎙 صوت فوري — تتكلم وترد بصوتها على طول';
+    var bits = [];
+    if (providerId === 'gemini') {
+      if (/flash-lite/.test(m)) bits.push('✍ سريع وخفيف، مناسب للدردشة اليومية والصور والملفات');
+      else if (/flash/.test(m)) bits.push('✍ متوازن بين السرعة والذكاء، وبيشوف الصور والفيديو والملفات');
+      else if (/pro/.test(m)) bits.push('✍ الأقوى للأسئلة الصعبة، بس أبطأ وحدّه المجاني أقل');
+      else bits.push('✍ كتابة وصور وملفات بنفس مفتاح Gemini');
+      if (m === GEMINI_OLD_TYPED_DEFAULT)
+        bits.push('اتقفل على المستخدمين الجدد، فممكن يرفض مفتاحك');
+    } else if (/vision|[-/]vl\b|pixtral|scout|maverick|internvl|molmo/.test(m)) {
+      bits.push('✍ بيشوف الصور ويرد كتابة + صوت الجهاز');
+    } else if (/coder|code/.test(m)) {
+      bits.push('✍ متخصص في البرمجة والكود + صوت الجهاز');
+    } else if (/reason|think|[-/]r1\b|qwq|gpt-oss/.test(m)) {
+      bits.push('✍ بيفكر بعمق قبل ما يرد، أقوى في الأسئلة الصعبة وأبطأ شوية + صوت الجهاز');
+    } else if (/llama/.test(m)) bits.push('✍ موديل Llama مفتوح، كويس في العربي + صوت الجهاز');
+    else if (/qwen/.test(m)) bits.push('✍ موديل Qwen، قوي في العربي والبرمجة + صوت الجهاز');
+    else if (/mistral|mixtral|ministral/.test(m)) bits.push('✍ موديل Mistral سريع + صوت الجهاز');
+    else if (/gemma/.test(m)) bits.push('✍ موديل Gemma خفيف وسريع + صوت الجهاز');
+    else if (/deepseek/.test(m)) bits.push('✍ موديل DeepSeek قوي في التفكير + صوت الجهاز');
+    else bits.push(MODE_TYPED);
+    var size = /(\d+(?:\.\d+)?)b\b/.exec(m);
+    if (size) {
+      var b = parseFloat(size[1]);
+      if (b >= 100) bits.push('حجم كبير جداً: أذكى وأبطأ');
+      else if (b >= 30) bits.push('حجم كبير: أذكى وأبطأ نسبياً');
+      else if (b <= 9) bits.push('حجم صغير: أسرع وأخف');
+    }
+    if (/mini|nano|small|lite|turbo|instant/.test(m) && providerId !== 'gemini')
+      bits.push('نسخة خفيفة سريعة');
+    if (/large|medium/.test(m) && providerId !== 'gemini')
+      bits.push('نسخة أكبر وأقوى');
+    if (/:free$/.test(m) || m === 'openrouter/free') bits.push('مجاني');
+    if (/preview|-exp\b|-exp-/.test(m))
+      bits.push('نسخة تجريبية، ممكن تتغير أو تقف فجأة');
+    return bits.join(' — ');
   }
 
   // Per-provider test status, persisted by the UI:
@@ -636,6 +772,16 @@
     pcmChunksToWavBase64: pcmChunksToWavBase64,
     liveModelsFrom: liveModelsFrom,
     geminiTypedModelsFrom: geminiTypedModelsFrom,
+    GEMINI_TYPED_DEFAULT: GEMINI_TYPED_DEFAULT,
+    GEMINI_OLD_TYPED_DEFAULT: GEMINI_OLD_TYPED_DEFAULT,
+    GEMINI_TYPED_FALLBACKS: GEMINI_TYPED_FALLBACKS,
+    isGeminiTypedModel: isGeminiTypedModel,
+    geminiTypedModelRank: geminiTypedModelRank,
+    rankGeminiTypedModels: rankGeminiTypedModels,
+    pickGeminiTypedModel: pickGeminiTypedModel,
+    geminiTypedFallbackChain: geminiTypedFallbackChain,
+    isModelUnavailableError: isModelUnavailableError,
+    modelDescAr: modelDescAr,
     PROVIDERS: PROVIDERS,
     REMOVED_PROVIDER_IDS: REMOVED_PROVIDER_IDS,
     MODE_LIVE: MODE_LIVE,

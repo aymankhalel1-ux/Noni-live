@@ -73,6 +73,11 @@
             line-height:1.55; white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word; }
   .me { align-self:flex-start; background:#1d4e89; border-bottom-right-radius:4px; }
   .noni { align-self:flex-end; background:#173d6b; border-bottom-left-radius:4px; }
+  .bubbleText { display:block; min-width:0; overflow-wrap:anywhere; }
+  .readBtn { display:block; margin-top:7px; padding:5px 13px; font-size:13px;
+             background:#0b1d3a; border:1px solid #3a6396; }
+  .pickerGroup { margin:14px 0 2px; font-size:14px; color:#cfe4ff; overflow-wrap:anywhere; }
+  #pickerNote { min-height:0; }
   .sys { align-self:center; background:transparent; color:#9fc3ea; font-size:13px; text-align:center; }
   /* Attachment preview bar */
   #attachBar { display:none; flex:none; align-items:center; gap:8px; min-width:0;
@@ -135,7 +140,7 @@
 <button id="talkBtn">ابدأ الكلام</button>
 <button id="modelPickerBtn" aria-haspopup="true">
   <span><span class="cur" id="curProviderName">Gemini</span><span class="curMode" id="curModeLabel">🎙 صوت فوري</span><span class="curModel" id="curModelName"></span></span>
-  <span>غيّر النموذج ▾</span>
+  <span>غيّر النسخة ▾</span>
 </button>
 
 <div id="chat"></div>
@@ -166,11 +171,12 @@
     <span>الملفات<span class="ahint">نصي لحد 200KB لكل المزودين، PDF لـGemini بس، وصوت بيتحول لنص الأول</span></span></button>
 </section>
 
-<section id="picker" aria-label="اختيار النموذج">
+<section id="picker" aria-label="اختيار نسخة النموذج">
   <div class="row" style="justify-content:space-between;align-items:center;margin-top:0">
-    <strong>اختر النموذج</strong><button id="closePicker" class="ghost">اقفل ✕</button>
+    <strong id="pickerTitle">نسخ النموذج</strong><button id="closePicker" class="ghost">اقفل ✕</button>
   </div>
-  <p class="hint">التبديل يدوي: دوس على النموذج اللي عاوزه وهيبقى هو المختار ✓. 🎙 صوت فوري على Gemini بس، والباقي ✍ كتابة + صوت الجهاز. الحالة تحت كل مزود هي نتيجة آخر اختبار اتصال.</p>
+  <p class="hint" id="pickerHint">دي نسخ المزود المختار بس. التبديل يدوي: دوس على النسخة اللي عاوزها وهي هتبقى المختارة ✓ وتتحفظ على طول. عشان تغيّر المزود نفسه افتح الإعدادات ودوس «اختار ده ✓» عند المزود.</p>
+  <p class="hint" id="pickerNote"></p>
   <div id="pickerList"></div>
   <label class="switchRow">
     <span><strong>تبديل تلقائي</strong>
@@ -184,8 +190,13 @@
   <p class="hint">كل مزود له مفتاحه المشفر لوحده على الموبايل، وعنوان الخدمة ثابت ومعروف (مفيش رابط يدوي عشان الأمان). دوس على اسم المزود عشان تفتح إعداداته. «اختبر الاتصال» بيجيب قائمة الموديلات من مفتاحك نفسه وبيسجل الحالة ✅/❌ بالسبب، وتقدر تكتب اسم موديل يدوياً.</p>
   <label class="switchRow">
     <span><strong>تبديل تلقائي عند فشل/انتهاء الحد</strong>
-      <span class="hint" style="display:block">مقفول افتراضياً — التبديل يدوي من قائمة النماذج.</span></span>
+      <span class="hint" style="display:block">مقفول افتراضياً — التبديل يدوي من مبدّل النسخ اللي فوق.</span></span>
     <input type="checkbox" id="autoSwitchSettings">
+  </label>
+  <label class="switchRow">
+    <span><strong>🔊 قراءة الردود المكتوبة بصوت الجهاز تلقائياً</strong>
+      <span class="hint" style="display:block">شغالة افتراضياً: كل رد مكتوب هيتقال بصوت الجهاز، وتقدر توقفه من زرار ⏹ تحت الرد. لو قفلتها، الرد هيظهر مكتوب بس وزرار 🔊 تحت كل رد يشغّله وقت ما تحب.</span></span>
+    <input type="checkbox" id="autoReadSettings">
   </label>
   <div id="providerSettings"></div>
 
