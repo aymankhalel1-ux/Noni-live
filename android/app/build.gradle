@@ -2,6 +2,9 @@ plugins {
     id 'com.android.application'
 }
 
+// CI may override the displayed version; local builds use the release below.
+def noniVersionName = System.getenv('NONI_VERSION_NAME') ?: '0.1.8'
+
 android {
     namespace 'com.aymankhalil.nonilive'
     compileSdk 34
@@ -10,13 +13,16 @@ android {
         applicationId "com.aymankhalil.nonilive"
         minSdk 26
         targetSdk 34
-        versionCode 17
-        versionName "0.1.7"
+        versionCode 18
+        versionName noniVersionName
     }
 
     buildTypes {
         debug {
-            // Debug APK installs directly on Ayman's phone for testing.
+            // Debug APK installs directly on Ayman's phone for testing and
+            // installs over the previous debug build (same debug signature).
+            // A signed release needs a keystore Ayman does not have yet, so
+            // do not switch signing until he creates one.
             minifyEnabled false
         }
         release {
