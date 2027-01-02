@@ -140,7 +140,44 @@
     return Math.min(1, peak);
   }
 
-  // ---- 100ms audio batching ------------------------------------------------
+  var LIVE_CHUNK_MS = 32; // 31 chunks/s: avg batching delay 16ms (was 50ms at 100ms)
+  var PLAYBACK_LEAD_MS = 10;
+  var TTS_FALLBACK_MODELS = ['gemini-3.1-flash-tts-preview',
+    'gemini-2.5-flash-preview-tts', 'gemini-2.5-pro-preview-tts'];
+  function ttsModelsFrom(models) {
+    var names = (models || []).map(function (m) {
+      return String((m && m.name) || m || '').replace(/^models\//, '');
+    }).filter(function (n) { return /tts/i.test(n); });
+    function score(n) {
+      var v = parseFloat((n.match(/(\d+\.\d+)/) || [0, 0])[1]);
+      return (/flash/i.test(n) ? 0 : 100) - v * 10;
+    }
+    names.sort(function (a, b) { return score(a) - score(b); });
+    var out = [];
+    names.concat(TTS_FALLBACK_MODELS).forEach(function (n) {
+      if (out.indexOf(n) === -1) out.push(n);
+    });
+    return out;
+  }
+  function ttsBody(text, voice, language) {
+    return JSON.stringify({ contents: [{ role: 'user', parts: [{ text: String(text).slice(0, 4000) }] }],
+      generationConfig: { responseModalities: ['AUDIO'],
+        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice || 'Aoede' } },
+          languageCode: language === 'en' ? 'en-US' : 'ar-EG' } } });
+  }
+  function geminiAudioFrom(data) {
+    var cand = ((data || {}).candidates || [])[0] || {};
+    var parts = (cand.content && cand.content.parts) || [];
+    for (var i = 0; i < parts.length; i++) {
+      var d = parts[i].inlineData || parts[i].inline_data;
+      if (d && d.data) {
+        var rate = parseInt(((d.mimeType || '').match(/rate=(\d+)/) || [])[1], 10) || 24000;
+        return { data: d.data, mimeType: d.mimeType || '', sampleRate: rate };
+      }
+    }
+    return null;
+  }
+  // ---- audio batching ------------------------------------------------
   // The worklet fires every 128 samples (~375 msg/s at 48kHz). Accumulate raw
   // PCM and emit one downsampled 16k chunk per batchMs (default 100ms ->
   // 10 msg/s), flushing the remainder on stop so the last words are sent.
@@ -801,6 +838,12 @@
     base64ToBytes: base64ToBytes,
     levelOf: levelOf,
     batchSizeFor: batchSizeFor,
+    LIVE_CHUNK_MS: LIVE_CHUNK_MS,
+    PLAYBACK_LEAD_MS: PLAYBACK_LEAD_MS,
+    TTS_FALLBACK_MODELS: TTS_FALLBACK_MODELS,
+    ttsModelsFrom: ttsModelsFrom,
+    ttsBody: ttsBody,
+    geminiAudioFrom: geminiAudioFrom,
     createPcmBatcher: createPcmBatcher,
     pcmChunksToWavBase64: pcmChunksToWavBase64,
     liveModelsFrom: liveModelsFrom,

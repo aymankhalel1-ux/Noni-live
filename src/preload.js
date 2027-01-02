@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld('noni', {
   sendChat: (opts) => ipcRenderer.invoke('chat:send', opts),
   cancelChat: (requestId) => ipcRenderer.invoke('chat:cancel', requestId),
   transcribe: (opts) => ipcRenderer.invoke('gemini:transcribe', opts),
+  geminiTts: (opts) => ipcRenderer.invoke('gemini:tts', opts),
   getVersion: () => ipcRenderer.invoke('app:version'),
   openLink: (url) => ipcRenderer.invoke('link:open', url),
   quit: () => ipcRenderer.invoke('app:quit'),

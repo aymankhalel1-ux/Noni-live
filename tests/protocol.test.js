@@ -301,3 +301,20 @@ test('desktop image flow simulated: data URL + inlineData + vision auto-select',
   assert.equal(g.contents[0].parts[1].inlineData.data, png);
   assert.equal(P.normalizeImageMime('x.webp', ''), 'image/webp');
 });
+
+test('0.1.11 latency constants + Gemini TTS helpers (desktop)', () => {
+  assert.equal(P.LIVE_CHUNK_MS, 32);
+  assert.equal(P.PLAYBACK_LEAD_MS, 10);
+  assert.equal(P.LIVE_CHUNK_MS / 2 + P.PLAYBACK_LEAD_MS, 26); // was 80ms
+  const models = P.ttsModelsFrom([{name:'models/gemini-2.5-pro-preview-tts'},
+    {name:'models/gemini-3.1-flash-tts-preview'}]);
+  assert.equal(models[0], 'gemini-3.1-flash-tts-preview');
+  const body = P.buildTtsBody('مساء الخير', 'Aoede', 'ar');
+  assert.deepEqual(body.generationConfig.responseModalities, ['AUDIO']);
+  assert.equal(P.extractGeminiAudio({candidates:[{content:{parts:[
+    {inlineData:{data:'QUJD',mimeType:'audio/L16;codec=pcm;rate=24000'}}]}}]}).data, 'QUJD');
+  const app = fs.readFileSync(path.join(root, 'src/app.js'), 'utf8');
+  assert.match(app, /latencyHint: 'interactive'/);
+  assert.match(app, /speakReply/);
+  assert.doesNotMatch(app, /sampleRate \/ 10/);
+});

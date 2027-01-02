@@ -526,7 +526,37 @@
     return (map[name] || 'مش قادرة أوصل للميكروفون') + (name || msg ? ' (' + [name, msg].filter(Boolean).join(': ') + ')' : '');
   }
 
-  return { MODELS, GEMINI_TYPED_MODEL, GEMINI_TYPED_FALLBACKS, VOICES, PROVIDERS, LIVE_LABEL, TYPED_LABEL,
+  /* سرعة الصوت الفوري: قطع 32ms (31 رسالة/ثانية) بدل 100ms —
+     متوسط تأخير التجميع 16ms بدل 50ms، واستهلاك معقول (مش 375/ثانية). */
+  const LIVE_CHUNK_MS = 32;
+  const PLAYBACK_LEAD_MS = 10;
+  const TTS_FALLBACK_MODELS = ['gemini-3.1-flash-tts-preview',
+    'gemini-2.5-flash-preview-tts', 'gemini-2.5-pro-preview-tts'];
+  function ttsModelsFrom(models) {
+    const names = (models || []).map((m) => String((m && m.name) || m || '').replace(/^models\//, ''))
+      .filter((n) => /tts/i.test(n));
+    const score = (n) => (/flash/i.test(n) ? 0 : 100) - (parseFloat((n.match(/(\d+\.\d+)/) || [0,0])[1]) * 10);
+    return [...new Set(names.sort((a,b) => score(a)-score(b)).concat(TTS_FALLBACK_MODELS))];
+  }
+  function buildTtsBody(text, voice, language) {
+    return { contents: [{ role: 'user', parts: [{ text: String(text).slice(0, 4000) }] }],
+      generationConfig: { responseModalities: ['AUDIO'],
+        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice || 'Aoede' } },
+          languageCode: language === 'en' ? 'en-US' : 'ar-EG' } } };
+  }
+  function extractGeminiAudio(data) {
+    const parts = (((data || {}).candidates || [])[0] || {}).content;
+    for (const part of (parts && parts.parts) || []) {
+      const d = part.inlineData || part.inline_data;
+      if (d && d.data) {
+        const rate = parseInt(((d.mimeType || '').match(/rate=(\d+)/) || [])[1], 10) || 24000;
+        return { data: d.data, mimeType: d.mimeType || 'audio/L16;codec=pcm;rate=24000', sampleRate: rate };
+      }
+    }
+    return null;
+  }
+  return { MODELS, LIVE_CHUNK_MS, PLAYBACK_LEAD_MS, TTS_FALLBACK_MODELS,
+           ttsModelsFrom, buildTtsBody, extractGeminiAudio, GEMINI_TYPED_MODEL, GEMINI_TYPED_FALLBACKS, VOICES, PROVIDERS, LIVE_LABEL, TYPED_LABEL,
            providerById, resolveProviderId, providerStatusText, autoSwitchOrder,
            modelsFromResponse, preferFreeModels, liveModelsFrom, geminiTextModelsFrom, geminiTypedChain, isModelUnavailable, modelDescAr,
            systemInstruction, canUseVision, normalizeImageMime, cleanBase64, visionModelFor, visionHintAr, validateAttachment,

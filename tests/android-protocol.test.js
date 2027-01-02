@@ -52,23 +52,24 @@ test('pcm round trip, clipping, downsample, binary frames, close reasons', () =>
   assert.match(P.wsCloseAr(1008, 'model not found'), /model not found/);
 });
 
-test('100ms audio batching: 375 quanta/s become ~10 chunks/s, flush on stop', () => {
-  assert.equal(P.batchSizeFor(48000, 100), 4800);
+test('32ms audio batching: 375 quanta/s become ~31 chunks/s, flush on stop', () => {
+  assert.equal(P.LIVE_CHUNK_MS, 32);
+  assert.equal(P.batchSizeFor(48000, P.LIVE_CHUNK_MS), 1536);
   const chunks = [];
-  const b = P.createPcmBatcher({ inputRate: 48000, batchMs: 100, onChunk: (c) => chunks.push(c) });
+  const b = P.createPcmBatcher({ inputRate: 48000, batchMs: P.LIVE_CHUNK_MS, onChunk: (c) => chunks.push(c) });
   // One second of worklet quanta (128 samples each = 375 messages).
   for (let i = 0; i < 375; i++) b.push(new Float32Array(128).fill(0.1));
-  assert.equal(chunks.length, 10);
-  // Each chunk is 100ms of 16k PCM16 = 1600 samples = 3200 bytes.
-  assert.equal(Buffer.from(chunks[0], 'base64').length, 3200);
-  assert.equal(b.pending(), 0);
+  assert.equal(chunks.length, 31); // 48000 samples / 1536 per 32ms chunk
+  // Each chunk is 32ms of 16k PCM16 = 512 samples = 1024 bytes.
+  assert.equal(Buffer.from(chunks[0], 'base64').length, 1024);
+  assert.equal(b.pending(), 384); // remainder held for next chunk
   // Partial remainder is held until flush (stop), then emitted once.
   b.push(new Float32Array(128).fill(0.1));
-  assert.equal(chunks.length, 10);
+  assert.equal(chunks.length, 31);
   b.flush();
-  assert.equal(chunks.length, 11);
+  assert.equal(chunks.length, 32);
   b.flush();
-  assert.equal(chunks.length, 11);
+  assert.equal(chunks.length, 32);
   assert.match(app, /createPcmBatcher/);
   assert.match(app, /micBatcher\.flush\(\)/);
 });
@@ -297,7 +298,7 @@ test('UI: attach menu (no camera), dictation, picker, CSP, overflow guards', () 
   assert.match(app, /testProvider/);
   assert.match(app, /tryTextChain/);
   assert.match(app, /بدّلت تلقائياً/);
-  assert.match(app, /speakDevice\(reply/, 'auto-read typed reply');
+  assert.match(app, /speakReply\(reply/, 'auto-read typed reply');
   assert.match(app, /autoRead/, 'auto-read toggle');
   assert.match(app, /readBtn|اسمع الرد/, 'read-aloud button');
   assert.match(app, /switchVersion/, 'top version switcher');
@@ -416,4 +417,25 @@ test('image flow simulated: mime/base64/data-url + vision auto-select per provid
   assert.equal(P.visionModelFor('cerebras', []), '');
   assert.match(app, /ensureVisionModel/);
   assert.match(app, /لموديل رؤية/);
+});
+
+test('0.1.11 latency: no pre-connect fetch, parallel start, Gemini TTS fallback', () => {
+  assert.equal(P.PLAYBACK_LEAD_MS, 10);
+  // Simulated added latency: batching avg = chunk/2, playback lead fixed.
+  const before = 100 / 2 + 30; // 100ms batch avg + 30ms desktop lead
+  const after = P.LIVE_CHUNK_MS / 2 + P.PLAYBACK_LEAD_MS;
+  assert.equal(before, 80); assert.equal(after, 26);
+  assert.match(app, /Promise\.all\(\[\s*startCapture/);
+  assert.doesNotMatch(app, /var prepare =/);
+  assert.match(app, /speakGeminiTts/);
+  assert.match(app, /ttsLangAvailable/);
+  const models = P.ttsModelsFrom([{name:'models/gemini-2.5-flash-preview-tts'},
+    {name:'models/gemini-3.1-flash-tts-preview'},{name:'models/gemini-3.8-flash'}]);
+  assert.equal(models[0], 'gemini-3.1-flash-tts-preview');
+  const body = JSON.parse(P.ttsBody('أهلاً', 'Aoede', 'ar'));
+  assert.deepEqual(body.generationConfig.responseModalities, ['AUDIO']);
+  assert.equal(body.generationConfig.speechConfig.languageCode, 'ar-EG');
+  const audio = P.geminiAudioFrom({candidates:[{content:{parts:[
+    {inlineData:{data:'QUJD', mimeType:'audio/L16;codec=pcm;rate=24000'}}]}}]});
+  assert.equal(audio.sampleRate, 24000);
 });

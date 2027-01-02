@@ -55,7 +55,9 @@ function appendBubble(kind, delta) {
   let cur = kind === 'me' ? curUserBubble : curNoniBubble;
   if (!cur) { cur = bubble(kind, ''); if (kind === 'me') curUserBubble = cur; else curNoniBubble = cur; }
   cur.querySelector('.bubbleText').textContent += delta;
-  els.chat.scrollTop = els.chat.scrollHeight;
+  if (!appendBubble._raf) appendBubble._raf = requestAnimationFrame(() => {
+    appendBubble._raf = 0; els.chat.scrollTop = els.chat.scrollHeight;
+  });
 }
 function endTurn() {
   if (curNoniBubble && curNoniBubble.querySelector('.bubbleText').textContent.trim()
@@ -66,7 +68,7 @@ function addReadBtn(bubbleEl) {
   const b = document.createElement('button');
   b.type = 'button'; b.className = 'readBtn'; b.textContent = '🔊 اقرأ الرد';
   b.title = 'اقرأ الرد ده بصوت الجهاز، ودوس تاني عشان توقف';
-  b.onclick = () => speakDevice(bubbleEl.querySelector('.bubbleText').textContent, b);
+  b.onclick = () => speakReply(bubbleEl.querySelector('.bubbleText').textContent, b);
   bubbleEl.appendChild(b);
 }
 function fillSelect(sel, values, current) {
@@ -600,6 +602,46 @@ function speakDevice(text, btn) {
   speechSynthesis.resume();
   speechSynthesis.speak(u);
 }
+/* قراءة الرد: صوت الجهاز لو فيه صوت عربي، وإلا صوت Gemini بمفتاحه */
+let geminiTtsSeq = 0, geminiTtsWarned = false;
+function hasArabicDeviceVoice() {
+  if (!('speechSynthesis' in window)) return false;
+  return speechSynthesis.getVoices().some((v) => v.lang && v.lang.toLowerCase().startsWith('ar'));
+}
+async function speakReply(text, btn) {
+  const clean = String(text || '').trim();
+  if (!clean) return;
+  if (btn && speakingBtn === btn) { geminiTtsSeq++; stopPlayback(); resetReadBtn(); return; }
+  const arabic = /[\u0600-\u06FF]/.test(clean);
+  if (!arabic || hasArabicDeviceVoice() || !window.noni.geminiTts) { speakDevice(clean, btn); return; }
+  const seq = ++geminiTtsSeq;
+  speechSynthesis && speechSynthesis.cancel();
+  speakingBtn = btn || null;
+  if (btn) btn.textContent = '⏳ بيجهز الصوت…';
+  try {
+    const r = await window.noni.geminiTts({ text: clean.slice(0, 4000),
+      voice: cfg.voice, language: 'ar' });
+    if (seq !== geminiTtsSeq) return;
+    if (r && r.ok && r.audio) {
+      if (btn) btn.textContent = '⏹ وقّف القراءة';
+      playPcm24k(r.audio, r.sampleRate || 24000);
+      const wait = setInterval(() => {
+        if (!playSources.length) { clearInterval(wait); if (seq === geminiTtsSeq) resetReadBtn(); }
+      }, 250);
+      return;
+    }
+    throw new Error((r && r.error) || 'Gemini TTS failed');
+  } catch (err) {
+    if (seq !== geminiTtsSeq) return;
+    resetReadBtn();
+    if (!geminiTtsWarned) {
+      geminiTtsWarned = true;
+      bubble('sys', 'صوت Gemini لقراءة الرد ما اشتغلش (' + String(err.message || err) +
+        ') — بجرب صوت الجهاز. لو مفيش صوت عربي على الجهاز ثبّته من إعدادات ويندوز.');
+    }
+    speakDevice(clean, btn);
+  }
+}
 /* ---------- المرفقات: صور / فيديو / ملفات (من غير كاميرا) ---------- */
 function closeAttachMenu() {
   els.attachMenu.hidden = true;
@@ -902,7 +944,7 @@ async function sendTypedToProvider(text, attachment) {
         history.push({ role: 'assistant', content: r.text });
         const replyBubble = bubble('noni', r.text);
         setStatus('جاهزة — اكتب تاني');
-        if (cfg.autoRead) speakDevice(r.text, replyBubble.querySelector('.readBtn'));
+        if (cfg.autoRead) speakReply(r.text, replyBubble.querySelector('.readBtn'));
         clearAttachment();
         return;
       }
@@ -932,19 +974,31 @@ async function sendTypedToProvider(text, attachment) {
 async function startMic() {
   micStream = await getMicStream(cfg.micId);
   try {
-    audioCtx = new AudioContext();
+    audioCtx = new AudioContext({ latencyHint: 'interactive' });
     await audioCtx.resume();
     const src = audioCtx.createMediaStreamSource(micStream);
     let buf = [];
+    let buffered = 0, lastLevelAt = 0;
+    const target = Math.round(audioCtx.sampleRate * P.LIVE_CHUNK_MS / 1000);
     const process = (samples) => {
       if (!audioCtx) return; /* رسائل متأخرة بعد الإيقاف */
-      els.level.style.width = Math.round(P.levelOf(samples) * 100) + '%';
+      const now = performance.now();
+      if (now - lastLevelAt >= 100) { /* مؤشر المستوى 10 مرات/ثانية بس */
+        lastLevelAt = now;
+        els.level.style.width = Math.round(P.levelOf(samples) * 100) + '%';
+      }
       buf.push(samples.slice ? samples.slice(0) : samples);
-      const total = buf.reduce((a, b) => a + b.length, 0);
-      if (total >= audioCtx.sampleRate / 10) { /* قطع 100ms */
-        const merged = new Float32Array(total);
-        let off = 0; for (const b of buf) { merged.set(b, off); off += b.length; }
-        buf = [];
+      buffered += samples.length;
+      while (buffered >= target) { /* قطع 32ms بالظبط، والباقي للقطعة الجاية */
+        const merged = new Float32Array(target);
+        let off = 0;
+        while (off < target) {
+          const take = Math.min(buf[0].length, target - off);
+          merged.set(buf[0].subarray(0, take), off);
+          off += take;
+          if (take === buf[0].length) buf.shift(); else buf[0] = buf[0].subarray(take);
+        }
+        buffered -= target;
         if (talking && ws && wsReady) {
           const pcm = P.floatToPcm16(P.downsample(merged, audioCtx.sampleRate, 16000));
           ws.send(JSON.stringify(P.buildAudioChunk(P.bytesToBase64(new Uint8Array(pcm.buffer)))));
@@ -982,18 +1036,18 @@ function stopMic() {
   captureNode = captureGain = micStream = audioCtx = null;
   els.level.style.width = '0';
 }
-function playPcm24k(b64) {
-  if (!playCtx) playCtx = new AudioContext({ sampleRate: 24000 });
+function playPcm24k(b64, rate) {
+  if (!playCtx) playCtx = new AudioContext({ sampleRate: 24000, latencyHint: 'interactive' });
   if (playCtx.state === 'suspended') playCtx.resume();
   const bytes = P.base64ToBytes(b64);
   const int16 = new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2));
   const float = P.pcm16ToFloat(int16);
-  const buffer = playCtx.createBuffer(1, float.length, 24000);
+  const buffer = playCtx.createBuffer(1, float.length, rate || 24000);
   buffer.copyToChannel(float, 0);
   const src = playCtx.createBufferSource();
   src.buffer = buffer; src.connect(playCtx.destination);
   const now = playCtx.currentTime;
-  if (playHead < now) playHead = now + 0.03;
+  if (playHead < now) playHead = now + P.PLAYBACK_LEAD_MS / 1000;
   src.start(playHead);
   playHead += buffer.duration;
   playSources.push(src);
@@ -1018,16 +1072,21 @@ async function startTalking() {
     return;
   }
   talking = true; /* قبل فتح الميك عشان أول قطع صوت ما تضيعش */
-  try { await startMic(); }
-  catch (err) {
+  els.talk.textContent = 'وقف الكلام';
+  /* الميك والاتصال مع بعض بالتوازي — مش واحد يستنى التاني */
+  const micP = startMic().then(() => null, (err) => err);
+  const connP = connect();
+  const micErr = await micP;
+  if (micErr) {
     talking = false;
-    const why = P.micErrorAr(err);
+    const why = P.micErrorAr(micErr);
     setStatus(why);
     bubble('sys', why);
+    closeWsIntentionally();
+    els.talk.textContent = 'ابدأ الكلام';
     return;
   }
-  if (!(await connect())) { stopTalking(false); return; }
-  els.talk.textContent = 'وقف الكلام';
+  if (!(await connP)) { stopTalking(false); return; }
   els.talk.classList.add('on');
   document.body.classList.add('listening');
   setStatus('بيسمعك دلوقتي، اتكلم');

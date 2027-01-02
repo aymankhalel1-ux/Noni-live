@@ -529,7 +529,15 @@ public class MainActivity extends Activity {
             return "ready";
         }
 
-        @JavascriptInterface
+                @JavascriptInterface
+        public boolean ttsLangAvailable(String lang) {
+            if (!ttsReady || tts == null || ttsFailed) return false;
+            int r = ttsLanguageResult(lang == null ? "ar-EG" : lang);
+            return r != TextToSpeech.LANG_MISSING_DATA
+                    && r != TextToSpeech.LANG_NOT_SUPPORTED;
+        }
+
+@JavascriptInterface
         public boolean ttsSpeak(String text, String lang, String utteranceId, boolean flush) {
             final String id = utteranceId == null ? "noni" : utteranceId;
             runOnUiThread(() -> speakNative(text, lang, id, flush));

@@ -528,7 +528,7 @@
       btn.textContent = '🔊 اسمع الرد';
       btn.setAttribute('aria-label', 'اقرأ الرد بصوت الجهاز');
       btn.addEventListener('click', function () {
-        speakDevice(bubbleTextOf(d), btn);
+        speakReply(bubbleTextOf(d), btn);
       });
       d.appendChild(btn);
     }
@@ -546,7 +546,10 @@
     var span = d.querySelector ? d.querySelector('.bubbleText') : null;
     if (span) span.textContent += chunk;
     else d.textContent += chunk;
-    $('chat').scrollTop = $('chat').scrollHeight;
+    if (!appendBubbleText._raf) appendBubbleText._raf = requestAnimationFrame(function () {
+      appendBubbleText._raf = 0;
+      var c = $('chat'); c.scrollTop = c.scrollHeight;
+    });
   }
   function readBtnOf(d) {
     return d && d.querySelector ? d.querySelector('.readBtn') : null;
@@ -560,14 +563,14 @@
   // ---- audio playback (24kHz chunks) --------------------------------------
   var playCtx = null, nextPlayTime = 0, playSources = [];
   function ensurePlayCtx() {
-    if (!playCtx) playCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (!playCtx) playCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
     if (playCtx.state === 'suspended') playCtx.resume();
     return playCtx;
   }
-  function playPcm24k(base64) {
+  function playPcm24k(base64, rate) {
     var ctx = ensurePlayCtx();
     var floats = P.pcm16Base64ToFloat32(base64);
-    var buffer = ctx.createBuffer(1, floats.length, 24000);
+    var buffer = ctx.createBuffer(1, floats.length, rate || 24000);
     buffer.copyToChannel(floats, 0);
     var src = ctx.createBufferSource();
     src.buffer = buffer;
@@ -614,6 +617,7 @@
     bubble('مش قادرة أقرأ الرد بصوت الجهاز. ' + guidance, 'sys');
   }
   // Native Android TextToSpeech callbacks (WebView has no speechSynthesis).
+  var lastSpeakText = '', lastSpeakBtn = null, geminiTtsSeq = 0, geminiTtsWarned = false;
   window.__ttsEvent = function (type, id, error) {
     if (type === 'start') {
       if (ttsBtn) ttsBtn.textContent = '⏹ وقّف الصوت';
@@ -622,8 +626,11 @@
       if (!nativeTtsRemaining) resetTtsBtn();
     } else if (type === 'error') {
       nativeTtsRemaining = 0;
+      var btn = ttsBtn;
       resetTtsBtn();
-      ttsErrorBubble(error || '');
+      if ((error === 'lang-missing' || error === 'lang-unsupported') && lastSpeakText) {
+        speakGeminiTts(lastSpeakText, btn); // no Arabic device voice -> Gemini voice
+      } else ttsErrorBubble(error || '');
     }
   };
   function refreshTtsVoices() {
@@ -690,6 +697,7 @@
     nativeTtsRemaining = 0;
   }
   function stopSpeaking() {
+    geminiTtsSeq++;
     try { if (bridge && bridge.ttsStop) bridge.ttsStop(); } catch (e) {}
     try { if (window.speechSynthesis) speechSynthesis.cancel(); } catch (e) {}
     resetTtsBtn();
@@ -739,7 +747,79 @@
     try { speakNextChunk(); } catch (e) { resetTtsBtn(); }
   }
 
-  // ---- microphone capture (100ms batched PCM) ------------------------------
+  // Read-aloud with Gemini's own voice (same key) when the phone has no
+  // Arabic device voice; native TTS stays the fallback.
+  function nativeArabicAvailable() {
+    try {
+      return !!(bridge && typeof bridge.ttsLangAvailable === 'function' &&
+        bridge.ttsLangAvailable('ar-EG'));
+    } catch (e) { return false; }
+  }
+  function speakGeminiTts(text, btn) {
+    var key = keyOf('gemini');
+    if (!key) { ttsErrorBubble('lang-missing'); return; }
+    stopSpeaking();
+    var seq = ++geminiTtsSeq;
+    ttsBtn = btn || null;
+    if (ttsBtn) ttsBtn.textContent = '⏳ بيجهز الصوت…';
+    var modelsP = settings.ttsModels && settings.ttsModels.length
+      ? Promise.resolve(settings.ttsModels)
+      : http('GET', P.modelsUrl(), { 'x-goog-api-key': key }, '').then(function (r) {
+          var models = P.ttsModelsFrom((r && r.models) || []);
+          settings.ttsModels = models; persist();
+          return models;
+        }).catch(function () { return P.TTS_FALLBACK_MODELS; });
+    modelsP.then(function (models) {
+      var chain = Promise.reject(new Error('start'));
+      models.slice(0, 5).forEach(function (model) {
+        chain = chain.catch(function () {
+          return http('POST',
+            'https://generativelanguage.googleapis.com/v1beta/models/' +
+              encodeURIComponent(model) + ':generateContent',
+            { 'x-goog-api-key': key, 'content-type': 'application/json' },
+            P.ttsBody(text, ($('voice') && $('voice').value) || 'Aoede', 'ar')
+          ).then(function (r) {
+            var data = {};
+            try { data = JSON.parse((r && r.body) || '{}'); } catch (e) {}
+            var audio = P.geminiAudioFrom(data);
+            if (!audio) throw new Error(P.formatProviderError('Gemini',
+              r && r.status, (r && (r.error || r.body)) || ''));
+            return audio;
+          });
+        });
+      });
+      return chain;
+    }).then(function (audio) {
+      if (seq !== geminiTtsSeq) return;
+      if (ttsBtn) ttsBtn.textContent = '⏹ وقّف الصوت';
+      playPcm24k(audio.data, audio.sampleRate || 24000);
+      var wait = setInterval(function () {
+        if (!playSources.length) { clearInterval(wait); if (seq === geminiTtsSeq) resetTtsBtn(); }
+      }, 250);
+    }).catch(function (err) {
+      if (seq !== geminiTtsSeq) return;
+      resetTtsBtn();
+      if (!geminiTtsWarned) {
+        geminiTtsWarned = true;
+        bubble('مش قادرة أقرأ الرد بصوت Gemini (' + String(err && err.message || err) +
+          '). ثبّت الصوت العربي من إعدادات الموبايل ← إمكانية الوصول ← تحويل النص إلى كلام.', 'sys');
+      }
+    });
+  }
+  function speakReply(text, btn) {
+    var clean = String(text || '').trim();
+    if (!clean) return;
+    if (btn && btn === ttsBtn) { geminiTtsSeq++; stopSpeaking(); stopPlayback(); return; }
+    lastSpeakText = clean; lastSpeakBtn = btn || null;
+    var arabic = /[\u0600-\u06FF]/.test(clean);
+    if (arabic && keyOf('gemini') && !nativeArabicAvailable()) {
+      speakGeminiTts(clean, btn);
+      return;
+    }
+    speakDevice(clean, btn);
+  }
+
+  // ---- microphone capture (32ms batched PCM) -------------------------------
   var micStream = null, micCtx = null, micNode = null, micSource = null, micBatcher = null;
   var micPermissionResolve = null;
   window.__micPermissionResult = function (granted) {
@@ -800,11 +880,11 @@
     if (name === 'NotSupportedError') return 'المتصفح الداخلي مش داعم فتح الميك هنا.' + detail;
     return 'مش قادرة أوصل للميكروفون.' + detail;
   }
-  // onChunk receives one base64 PCM16/16k chunk per 100ms (10/s, not 375/s).
+  // onChunk: one 32ms chunk (~31/s) — avg batching delay 16ms, battery sane.
   function startCapture(onChunk) {
     return getMic().then(function (stream) {
       micStream = stream;
-      micCtx = new (window.AudioContext || window.webkitAudioContext)();
+      micCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
       micSource = micCtx.createMediaStreamSource(stream);
       var analyser = micCtx.createAnalyser();
       analyser.fftSize = 512;
@@ -817,7 +897,7 @@
       micStream._levelTimer = levelTimer;
 
       micBatcher = P.createPcmBatcher({
-        inputRate: micCtx.sampleRate, batchMs: 100, onChunk: onChunk
+        inputRate: micCtx.sampleRate, batchMs: P.LIVE_CHUNK_MS, onChunk: onChunk
       });
       function emit(floats) { micBatcher.push(floats); }
       var workletCode = 'class C extends AudioWorkletProcessor{process(i){var c=i[0]&&i[0][0];' +
@@ -878,10 +958,14 @@
       $('settings').classList.add('open');
       return Promise.reject(new Error('no key'));
     }
-    var prepare = (settings.discovered.gemini || []).length
-      ? Promise.resolve()
-      : fetchGeminiLiveModels(key).catch(function () { return null; });
-    return prepare.then(function () { return connectWithModel(key, opts, 0, null); });
+    // No model-list fetch before connecting (that delayed every first talk):
+    // connect with the cached/chosen model now, refresh the list in the
+    // background for next time.
+    var p = connectWithModel(key, opts, 0, null);
+    p.then(function () {
+      fetchGeminiLiveModels(key).catch(function () { return null; });
+    }, function () {});
+    return p;
   }
 
   function connectWithModel(key, opts, index, lastClose) {
@@ -1004,13 +1088,15 @@
     $('talkBtn').textContent = 'وقف الكلام';
     $('talkBtn').classList.add('on');
     setStatus('بفتح الميك والاتصال…', 'listening');
-    startCapture(function (base64) {
-      if (session && session.ws.readyState === WebSocket.OPEN) {
-        session.ws.send(JSON.stringify(P.audioChunkMessage(base64)));
-      }
-    }).then(function () {
-      return connectLive({});
-    }).catch(function (err) {
+    // Mic and connection in parallel — neither waits for the other.
+    Promise.all([
+      startCapture(function (base64) {
+        if (session && session.ws.readyState === WebSocket.OPEN) {
+          session.ws.send(JSON.stringify(P.audioChunkMessage(base64)));
+        }
+      }),
+      connectLive({})
+    ]).catch(function (err) {
       var text = err && err.isMic ? micErrorText(err)
         : (err && err.message) ||
           'الاتصال فشل — الموديلات مش متاحة أو الحد المجاني خلص، جرب بعد شوية';
@@ -1458,7 +1544,7 @@
       history.push({ role: 'assistant', content: reply });
       // Auto-read typed replies with the device voice (ON by default);
       // the 🔊 button under the bubble replays/stops either way.
-      if (settings.autoRead) speakDevice(reply, readBtnOf(replyBubble));
+      if (settings.autoRead) speakReply(reply, readBtnOf(replyBubble));
       setStatus('جاهزة');
       setPending(false);
     }).catch(function (err) {

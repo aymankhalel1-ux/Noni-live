@@ -445,3 +445,34 @@ ipcMain.handle('gemini:transcribe', async (_e, opts) => {
       ? { ok: false, error: 'ما سمعتش كلام واضح — جرب تاني وقرّب من الميك' } : r);
   } catch (err) { return networkFail(err); }
 });
+
+/* قراءة الرد بصوت Gemini لما صوت الجهاز العربي مش موجود */
+ipcMain.handle('gemini:tts', async (_e, opts) => {
+  const key = readKey('gemini');
+  if (!key) return { ok: false, error: 'مفيش مفتاح Gemini محفوظ' };
+  const text = String((opts && opts.text) || '').slice(0, 4000);
+  if (!text.trim()) return { ok: false, error: 'مفيش نص يتقري' };
+  try {
+    const models = await geminiTextModels(key, AbortSignal.timeout(15000));
+    let last = null;
+    for (const model of P.ttsModelsFrom(models).slice(0, 5)) {
+      const { res, data } = await fetchJson(
+        providerById('gemini').baseUrl + '/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
+          method: 'POST',
+          headers: { 'x-goog-api-key': key, 'content-type': 'application/json' },
+          body: JSON.stringify(P.buildTtsBody(text, (opts && opts.voice) || 'Aoede',
+            (opts && opts.language) === 'en' ? 'en' : 'ar')),
+          signal: AbortSignal.timeout(60000)
+        });
+      if (res.ok) {
+        const audio = P.extractGeminiAudio(data);
+        if (audio) return { ok: true, audio: audio.data, sampleRate: audio.sampleRate, modelUsed: model };
+        last = { ok: false, error: 'موديل الصوت رد من غير صوت' };
+        continue;
+      }
+      last = failFrom(res.status, data);
+      if (!P.isModelUnavailable(res.status, last.providerMessage)) return last;
+    }
+    return last || { ok: false, error: 'مفيش موديل صوت Gemini متاح لمفتاحك' };
+  } catch (err) { return networkFail(err); }
+});
