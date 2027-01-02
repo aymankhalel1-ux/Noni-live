@@ -58,6 +58,6 @@
     "dist:linux": "electron-builder --linux deb AppImage",
     "postinstall": "node scripts/make-icon.js"
   },
-  "version": "0.1.11",
+  "version": "0.1.12",
   "homepage": "https://github.com/aymankhalel1-ux/Noni-live"
 }

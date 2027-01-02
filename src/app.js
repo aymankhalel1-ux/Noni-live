@@ -517,10 +517,10 @@ function connectWithModel(key) {
     socket.binaryType = 'arraybuffer';
     let settled = false;
     const timer = setTimeout(() => {
-      bubble('sys', 'الاتصال بـ' + model + ' خد وقت طويل (20 ثانية)');
+      bubble('sys', 'الاتصال بـ' + model + ' خد وقت طويل (7 ثواني) — بجرب اللي بعده');
       try { socket.close(); } catch {}
       fail();
-    }, 20000);
+    }, 7000);
     const fail = () => {
       if (settled || wsIntentionalClose) { clearTimeout(timer); if (!settled) { settled = true; resolve(false); } return; }
       settled = true; wsReady = false; clearTimeout(timer);
@@ -619,18 +619,18 @@ async function speakReply(text, btn) {
   speakingBtn = btn || null;
   if (btn) btn.textContent = '⏳ بيجهز الصوت…';
   try {
-    const r = await window.noni.geminiTts({ text: clean.slice(0, 4000),
-      voice: cfg.voice, language: 'ar' });
-    if (seq !== geminiTtsSeq) return;
-    if (r && r.ok && r.audio) {
-      if (btn) btn.textContent = '⏹ وقّف القراءة';
-      playPcm24k(r.audio, r.sampleRate || 24000);
-      const wait = setInterval(() => {
-        if (!playSources.length) { clearInterval(wait); if (seq === geminiTtsSeq) resetReadBtn(); }
-      }, 250);
-      return;
+    const chunks=P.splitSentences(clean.slice(0,4000));
+    let nextP=window.noni.geminiTts({text:chunks[0],voice:cfg.voice,language:'ar',ttsModel:cfg.ttsModel||''});
+    for(let i=0;i<chunks.length;i++){
+      const r=await nextP; if(seq!==geminiTtsSeq) return;
+      if(!(r&&r.ok&&r.audio)) throw new Error((r&&r.error)||'Gemini TTS failed');
+      if(r.modelUsed&&cfg.ttsModel!==r.modelUsed){cfg.ttsModel=r.modelUsed; if(window.noni.saveConfig)window.noni.saveConfig(cfg);}
+      if(i+1<chunks.length) nextP=window.noni.geminiTts({text:chunks[i+1],voice:cfg.voice,language:'ar',ttsModel:cfg.ttsModel||''});
+      if(btn)btn.textContent='⏹ وقّف القراءة';
+      await new Promise(res=>{playEndedCb=res; playPcm24k(r.audio,r.sampleRate||24000);});
+      if(seq!==geminiTtsSeq) return;
     }
-    throw new Error((r && r.error) || 'Gemini TTS failed');
+    resetReadBtn(); return;
   } catch (err) {
     if (seq !== geminiTtsSeq) return;
     resetReadBtn();
@@ -1006,12 +1006,32 @@ async function startMic() {
       }
     };
     try {
-      const workletCode = `class Cap extends AudioWorkletProcessor{process(i){const c=i[0][0];if(c)this.port.postMessage(c.slice(0));return true}}registerProcessor('cap',Cap)`;
+      const workletCode = `class Cap extends AudioWorkletProcessor{constructor(o){super();this.buf=[];this.n=0;
+this.target=Math.round(sampleRate*32/1000);}process(i){const c=i[0][0];if(!c)return true;
+this.buf.push(c.slice(0));this.n+=c.length;
+while(this.n>=this.target){const m=new Float32Array(this.target);let off=0;
+while(off<this.target){const take=Math.min(this.buf[0].length,this.target-off);
+m.set(this.buf[0].subarray(0,take),off);off+=take;
+if(take===this.buf[0].length)this.buf.shift();else this.buf[0]=this.buf[0].subarray(take);}
+this.n-=this.target;const ratio=sampleRate/16000,len=Math.floor(m.length/ratio);
+const pcm=new Int16Array(len);let sum=0;
+for(let k=0;k<len;k++){const s=Math.floor(k*ratio),e=Math.min(m.length,Math.floor((k+1)*ratio));
+let a=0;for(let j=s;j<e;j++)a+=m[j];a/=Math.max(1,e-s);sum+=a*a;
+const v=Math.max(-1,Math.min(1,a));pcm[k]=v<0?Math.round(v*32768):Math.round(v*32767);}
+const level=Math.min(1,Math.sqrt(sum/Math.max(1,len))*4);
+this.port.postMessage({pcm:pcm,level:level},[pcm.buffer]);}return true}}
+registerProcessor('cap',Cap)`;
       const url = URL.createObjectURL(new Blob([workletCode], { type: 'text/javascript' }));
       await audioCtx.audioWorklet.addModule(url);
       URL.revokeObjectURL(url);
       captureNode = new AudioWorkletNode(audioCtx, 'cap');
-      captureNode.port.onmessage = (e) => process(e.data);
+      captureNode.port.onmessage = (e) => { /* PCM16 جاهز من الـWorklet: 31 رسالة/ثانية */
+        if (!audioCtx) return;
+        const now=performance.now();
+        if(now-lastLevelAt>=100){lastLevelAt=now;els.level.style.width=Math.round(e.data.level*100)+'%';}
+        if(talking&&ws&&wsReady) ws.send(JSON.stringify(P.buildAudioChunk(
+          P.bytesToBase64(new Uint8Array(e.data.pcm.buffer)))));
+      };
       src.connect(captureNode);
     } catch {
       /* بديل لو الـ Worklet اتمنع: التقاط مباشر من غير Blob */
@@ -1036,9 +1056,11 @@ function stopMic() {
   captureNode = captureGain = micStream = audioCtx = null;
   els.level.style.width = '0';
 }
+function ensurePlayCtx(){ if(!playCtx) playCtx=new AudioContext({sampleRate:24000,latencyHint:'interactive'});
+  if(playCtx.state==='suspended') playCtx.resume(); return playCtx; }
+let playEndedCb=null;
 function playPcm24k(b64, rate) {
-  if (!playCtx) playCtx = new AudioContext({ sampleRate: 24000, latencyHint: 'interactive' });
-  if (playCtx.state === 'suspended') playCtx.resume();
+  ensurePlayCtx();
   const bytes = P.base64ToBytes(b64);
   const int16 = new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2));
   const float = P.pcm16ToFloat(int16);
@@ -1054,7 +1076,8 @@ function playPcm24k(b64, rate) {
   document.body.classList.add('speaking');
   src.onended = () => {
     playSources = playSources.filter((s) => s !== src);
-    if (!playSources.length) document.body.classList.remove('speaking');
+    if (!playSources.length) { document.body.classList.remove('speaking');
+      if (playEndedCb) { const cb=playEndedCb; playEndedCb=null; cb(); } }
   };
 }
 function stopPlayback() {
@@ -1071,6 +1094,7 @@ async function startTalking() {
     bubble('sys', 'الموديل الحالي للدردشة المكتوبة والرد بصوت الجهاز. للدردشة الصوتية الفورية اختار Gemini Live من قائمة الموديلات فوق.');
     return;
   }
+  ensurePlayCtx(); /* تجهيز التشغيل قبل أول رد */
   talking = true; /* قبل فتح الميك عشان أول قطع صوت ما تضيعش */
   els.talk.textContent = 'وقف الكلام';
   /* الميك والاتصال مع بعض بالتوازي — مش واحد يستنى التاني */

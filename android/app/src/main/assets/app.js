@@ -391,7 +391,7 @@
           all = all.concat(data.models || []);
           token = data.nextPageToken || '';
           if (token && ++pages < 5) return next();
-          settings.discovered.gemini = P.liveModelsFrom(all);
+          settings.discovered.gemini = P.liveModelsFrom(all); settings.liveModelsAt = Date.now();
           settings.discovered.geminiTyped = P.geminiTypedModelsFrom(all);
           // Auto-pick a working typed model from the key's list when the
           // saved one is not offered to this key, or is the old default
@@ -561,9 +561,9 @@
   bubble('أهلاً بيك في نوني لايف 💛 🎙 صوت فوري على Gemini، و✍ كتابة + صوت الجهاز على الباقي، من غير تنفيذ أوامر.', 'sys');
 
   // ---- audio playback (24kHz chunks) --------------------------------------
-  var playCtx = null, nextPlayTime = 0, playSources = [];
+  var playCtx = null, nextPlayTime = 0, playSources = [], playEndedCb = null;
   function ensurePlayCtx() {
-    if (!playCtx) playCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+    if (!playCtx) playCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000, latencyHint: 'interactive' });
     if (playCtx.state === 'suspended') playCtx.resume();
     return playCtx;
   }
@@ -575,14 +575,15 @@
     var src = ctx.createBufferSource();
     src.buffer = buffer;
     src.connect(ctx.destination);
-    var start = Math.max(ctx.currentTime, nextPlayTime);
+    var start = Math.max(ctx.currentTime + (P.PLAYBACK_LEAD_MS||10)/1000, nextPlayTime);
     src.start(start);
     nextPlayTime = start + buffer.duration;
     playSources.push(src);
     setStatus('بتتكلم…', 'speaking');
     src.onended = function () {
       playSources = playSources.filter(function (s) { return s !== src; });
-      if (!playSources.length && session) setStatus('بيسمعك دلوقتي، اتكلم', 'listening');
+      if (!playSources.length) { if (session) setStatus('بيسمعك دلوقتي، اتكلم', 'listening');
+        if (playEndedCb) { var cb=playEndedCb; playEndedCb=null; cb(); } }
     };
   }
   function stopPlayback() {
@@ -751,6 +752,8 @@
   // Arabic device voice; native TTS stays the fallback.
   function nativeArabicAvailable() {
     try {
+      if (bridge && typeof bridge.ttsStatus === 'function' &&
+          bridge.ttsStatus('ar-EG') === 'init') return true; /* لسه بيجهز: ما نهربش لـGemini */
       return !!(bridge && typeof bridge.ttsLangAvailable === 'function' &&
         bridge.ttsLangAvailable('ar-EG'));
     } catch (e) { return false; }
@@ -765,37 +768,50 @@
     var modelsP = settings.ttsModels && settings.ttsModels.length
       ? Promise.resolve(settings.ttsModels)
       : http('GET', P.modelsUrl(), { 'x-goog-api-key': key }, '').then(function (r) {
-          var models = P.ttsModelsFrom((r && r.models) || []);
-          settings.ttsModels = models; persist();
-          return models;
+          var parsed = {}; try { parsed = JSON.parse((r && r.body) || '{}'); } catch (e) {}
+          var models = P.ttsModelsFrom(parsed.models || []);
+          settings.ttsModels = models; persist(); return models;
         }).catch(function () { return P.TTS_FALLBACK_MODELS; });
-    modelsP.then(function (models) {
+    function fetchChunk(models, chunkText) {
+      var ordered = settings.ttsModelUsed
+        ? [settings.ttsModelUsed].concat(models.filter(function(m){return m!==settings.ttsModelUsed;}))
+        : models;
       var chain = Promise.reject(new Error('start'));
-      models.slice(0, 5).forEach(function (model) {
+      ordered.slice(0, 5).forEach(function (model) {
         chain = chain.catch(function () {
           return http('POST',
             'https://generativelanguage.googleapis.com/v1beta/models/' +
               encodeURIComponent(model) + ':generateContent',
             { 'x-goog-api-key': key, 'content-type': 'application/json' },
-            P.ttsBody(text, ($('voice') && $('voice').value) || 'Aoede', 'ar')
+            P.ttsBody(chunkText, ($('voice') && $('voice').value) || 'Aoede', 'ar')
           ).then(function (r) {
-            var data = {};
-            try { data = JSON.parse((r && r.body) || '{}'); } catch (e) {}
+            var data = {}; try { data = JSON.parse((r && r.body) || '{}'); } catch (e) {}
             var audio = P.geminiAudioFrom(data);
             if (!audio) throw new Error(P.formatProviderError('Gemini',
               r && r.status, (r && (r.error || r.body)) || ''));
+            if (settings.ttsModelUsed !== model) { settings.ttsModelUsed = model; persist(); }
             return audio;
           });
         });
       });
       return chain;
-    }).then(function (audio) {
-      if (seq !== geminiTtsSeq) return;
-      if (ttsBtn) ttsBtn.textContent = '⏹ وقّف الصوت';
-      playPcm24k(audio.data, audio.sampleRate || 24000);
-      var wait = setInterval(function () {
-        if (!playSources.length) { clearInterval(wait); if (seq === geminiTtsSeq) resetTtsBtn(); }
-      }, 250);
+    }
+    modelsP.then(function (models) {
+      var chunks = P.splitSentences(text);
+      var nextP = fetchChunk(models, chunks[0]);
+      var step = function (i) {
+        if (i >= chunks.length) { resetTtsBtn(); return Promise.resolve(); }
+        return nextP.then(function (audio) {
+          if (seq !== geminiTtsSeq) return;
+          if (i + 1 < chunks.length) nextP = fetchChunk(models, chunks[i + 1]);
+          if (ttsBtn) ttsBtn.textContent = '⏹ وقّف الصوت';
+          return new Promise(function (res) {
+            playEndedCb = res;
+            playPcm24k(audio.data, audio.sampleRate || 24000);
+          }).then(function () { return step(i + 1); });
+        });
+      };
+      return step(0);
     }).catch(function (err) {
       if (seq !== geminiTtsSeq) return;
       resetTtsBtn();
@@ -900,8 +916,19 @@
         inputRate: micCtx.sampleRate, batchMs: P.LIVE_CHUNK_MS, onChunk: onChunk
       });
       function emit(floats) { micBatcher.push(floats); }
-      var workletCode = 'class C extends AudioWorkletProcessor{process(i){var c=i[0]&&i[0][0];' +
-        'if(c)this.port.postMessage(c.slice(0));return true;}}registerProcessor("noni-cap",C);';
+      var workletCode = 'class C extends AudioWorkletProcessor{constructor(){super();this.buf=[];this.n=0;'+
+        'this.target=Math.round(sampleRate*32/1000);}process(i){var c=i[0]&&i[0][0];if(!c)return true;'+
+        'this.buf.push(c.slice(0));this.n+=c.length;while(this.n>=this.target){'+
+        'var m=new Float32Array(this.target),off=0;while(off<this.target){'+
+        'var take=Math.min(this.buf[0].length,this.target-off);'+
+        'm.set(this.buf[0].subarray(0,take),off);off+=take;'+
+        'if(take===this.buf[0].length)this.buf.shift();else this.buf[0]=this.buf[0].subarray(take);}'+
+        'this.n-=this.target;var ratio=sampleRate/16000,len=Math.floor(m.length/ratio);'+
+        'var pcm=new Int16Array(len);for(var k=0;k<len;k++){var s=Math.floor(k*ratio),'+
+        'e=Math.min(m.length,Math.floor((k+1)*ratio)),a=0;for(var j=s;j<e;j++)a+=m[j];'+
+        'a/=Math.max(1,e-s);var v=Math.max(-1,Math.min(1,a));'+
+        'pcm[k]=v<0?Math.round(v*32768):Math.round(v*32767);}'+
+        'this.port.postMessage(pcm,[pcm.buffer]);}return true;}}registerProcessor("noni-cap",C);';
       var useFallback = function () {
         micNode = micCtx.createScriptProcessor(4096, 1, 1);
         micNode.onaudioprocess = function (e) { emit(e.inputBuffer.getChannelData(0).slice(0)); };
@@ -913,7 +940,7 @@
         return micCtx.audioWorklet.addModule(url).then(function () {
           URL.revokeObjectURL(url);
           micNode = new AudioWorkletNode(micCtx, 'noni-cap');
-          micNode.port.onmessage = function (e) { emit(e.data); };
+          micNode.port.onmessage = function (e) { onChunk(P.bytesToBase64(new Uint8Array(e.data.buffer))); };
           micSource.connect(micNode);
         }).catch(function () {
           URL.revokeObjectURL(url);
@@ -961,9 +988,12 @@
     // No model-list fetch before connecting (that delayed every first talk):
     // connect with the cached/chosen model now, refresh the list in the
     // background for next time.
+    ensurePlayCtx(); /* تجهيز التشغيل قبل أول رد */
     var p = connectWithModel(key, opts, 0, null);
     p.then(function () {
-      fetchGeminiLiveModels(key).catch(function () { return null; });
+      var fresh = settings.liveModelsAt && (Date.now()-settings.liveModelsAt < 24*3600*1000)
+        && settings.discovered.gemini && settings.discovered.gemini.length;
+      if (!fresh) fetchGeminiLiveModels(key).catch(function () { return null; });
     }, function () {});
     return p;
   }
@@ -981,10 +1011,10 @@
       var ws = new WebSocket(P.liveUrl(key));
       ws.binaryType = 'arraybuffer'; // Gemini sends binary frames
       var settled = false, closeInfo = null;
-      session = { ws: ws, modelIndex: index, preview: !!opts.preview };
+      session = { ws: ws, modelIndex: index, preview: !!opts.preview, ready: false };
       var timer = setTimeout(function () {
         if (!settled) { try { ws.close(); } catch (e) {} }
-      }, 20000);
+      }, 7000);
       function fail(info) {
         if (settled) return;
         settled = true;
@@ -1000,6 +1030,7 @@
         var handle = function (msg) {
           if (!msg) return;
           if (msg.setupComplete) {
+            if (session && session.ws === ws) session.ready = true;
             if (!settled) {
               settled = true;
               clearTimeout(timer);
@@ -1041,12 +1072,10 @@
     if (sc.inputTranscription && sc.inputTranscription.text) {
       if (!pendingUserBubble) pendingUserBubble = bubble('', 'me');
       appendBubbleText(pendingUserBubble, sc.inputTranscription.text);
-      $('chat').scrollTop = $('chat').scrollHeight;
     }
     if (sc.outputTranscription && sc.outputTranscription.text) {
       if (!pendingNoniBubble) pendingNoniBubble = bubble('', 'noni');
       appendBubbleText(pendingNoniBubble, sc.outputTranscription.text);
-      $('chat').scrollTop = $('chat').scrollHeight;
     }
     var parts = (sc.modelTurn && sc.modelTurn.parts) || [];
     parts.forEach(function (part) {
@@ -1061,6 +1090,7 @@
         history.push({ role: 'user', content: bubbleTextOf(pendingUserBubble) });
       if (pendingNoniBubble && bubbleTextOf(pendingNoniBubble))
         history.push({ role: 'assistant', content: bubbleTextOf(pendingNoniBubble) });
+      history = history.slice(-12);
       pendingUserBubble = null;
       pendingNoniBubble = null;
     }
@@ -1091,7 +1121,7 @@
     // Mic and connection in parallel — neither waits for the other.
     Promise.all([
       startCapture(function (base64) {
-        if (session && session.ws.readyState === WebSocket.OPEN) {
+        if (session && session.ready && session.ws.readyState === WebSocket.OPEN) {
           session.ws.send(JSON.stringify(P.audioChunkMessage(base64)));
         }
       }),
@@ -1501,12 +1531,12 @@
     // History stores a placeholder, never base64.
     var entry = { role: 'user',
       content: text + (att ? ' ' + P.attachmentPlaceholder(att) : '') };
-    history.push(entry);
+    history.push(entry); history = history.slice(-12);
     clearAttachment();
 
     // Live voice session open and nothing attached: speak the reply.
     if (provider === 'gemini' && !att &&
-        session && session.ws.readyState === WebSocket.OPEN) {
+        session && session.ready && session.ws.readyState === WebSocket.OPEN) {
       pendingNoniBubble = null;
       session.ws.send(JSON.stringify(P.textTurnMessage(text)));
       return;
@@ -1541,7 +1571,7 @@
         bubble('بدّلت تلقائياً إلى ' + prov.name + ' (' + typedModelOf(id) + ') ✅', 'sys');
       }
       var replyBubble = bubble(reply, 'noni');
-      history.push({ role: 'assistant', content: reply });
+      history.push({ role: 'assistant', content: reply }); history = history.slice(-12);
       // Auto-read typed replies with the device voice (ON by default);
       // the 🔊 button under the bubble replays/stops either way.
       if (settings.autoRead) speakReply(reply, readBtnOf(replyBubble));

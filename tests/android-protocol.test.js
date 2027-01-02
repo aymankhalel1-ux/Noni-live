@@ -22,7 +22,7 @@ test('setup message has model, audio, voice, transcription, no tools', () => {
   assert.equal(m.setup.tools, undefined);
   assert.deepEqual(Object.keys(m.setup).sort(),
     ['generationConfig', 'inputAudioTranscription', 'model',
-     'outputAudioTranscription', 'systemInstruction']);
+     'outputAudioTranscription', 'realtimeInputConfig', 'systemInstruction']);
   assert.match(P.setupMessage('m', 'Aoede', 'en').setup.systemInstruction.parts[0].text, /English/);
 });
 
@@ -438,4 +438,20 @@ test('0.1.11 latency: no pre-connect fetch, parallel start, Gemini TTS fallback'
   const audio = P.geminiAudioFrom({candidates:[{content:{parts:[
     {inlineData:{data:'QUJD', mimeType:'audio/L16;codec=pcm;rate=24000'}}]}}]});
   assert.equal(audio.sampleRate, 24000);
+});
+
+test('0.1.12 android VAD, cache, ready gate, TTS parse, history', () => {
+  const fs2 = require('node:fs'); const path2 = require('node:path');
+  const root2 = path2.join(__dirname, '..');
+  const s = P.setupMessage('gemini-2.5-flash-native-audio-latest','Aoede','ar').setup;
+  assert.equal(s.generationConfig.thinkingConfig.thinkingBudget, 0);
+  assert.equal(s.realtimeInputConfig.automaticActivityDetection.silenceDurationMs, 400);
+  assert.equal(P.splitSentences('أ'.repeat(50)+'. '+'ب'.repeat(50)+'؟').length,2);
+  const app = fs2.readFileSync(path2.join(root2,'android/app/src/main/assets/app.js'),'utf8');
+  assert.match(app, /JSON\.parse\(\(r && r\.body\)/);
+  assert.match(app, /24\*3600\*1000/);
+  assert.match(app, /session\.ready/);
+  assert.match(app, /sampleRate: 24000/);
+  assert.match(app, /history = history\.slice\(-12\)/);
+  assert.doesNotMatch(app, /var wait = setInterval/);
 });

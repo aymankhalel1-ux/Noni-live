@@ -455,7 +455,8 @@ ipcMain.handle('gemini:tts', async (_e, opts) => {
   try {
     const models = await geminiTextModels(key, AbortSignal.timeout(15000));
     let last = null;
-    for (const model of P.ttsModelsFrom(models).slice(0, 5)) {
+    const pref=String((opts&&opts.ttsModel)||'').trim(); const ttsList=[...new Set([pref,...P.ttsModelsFrom(models)].filter(Boolean))].slice(0,5);
+    for (const model of ttsList) {
       const { res, data } = await fetchJson(
         providerById('gemini').baseUrl + '/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
           method: 'POST',

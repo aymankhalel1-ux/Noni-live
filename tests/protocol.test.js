@@ -318,3 +318,17 @@ test('0.1.11 latency constants + Gemini TTS helpers (desktop)', () => {
   assert.match(app, /speakReply/);
   assert.doesNotMatch(app, /sampleRate \/ 10/);
 });
+
+test('0.1.12 VAD + thinking + sentence TTS + worklet batching', () => {
+  const s = P.buildSetup({model:'gemini-2.5-flash-native-audio-latest',voice:'Aoede',language:'ar'}).setup;
+  assert.equal(s.generationConfig.thinkingConfig.thinkingBudget, 0);
+  const vad = s.realtimeInputConfig.automaticActivityDetection;
+  assert.equal(vad.endOfSpeechSensitivity, 'END_SENSITIVITY_HIGH');
+  assert.ok(vad.silenceDurationMs >= 350 && vad.silenceDurationMs <= 500);
+  const long='أ'.repeat(50)+'. '+'ب'.repeat(50)+'؟'; assert.equal(P.splitSentences(long).length,2); assert.equal(P.splitSentences('أهلاً. تمام!').length,1);
+  const app = fs.readFileSync(path.join(root,'src/app.js'),'utf8');
+  assert.match(app, /ensurePlayCtx\(\)/);
+  assert.match(app, /this\.target=Math\.round\(sampleRate\*32\/1000\)/);
+  assert.doesNotMatch(app, /setInterval\(\(\) => \{\s*if \(!playSources/);
+  assert.match(app, /\}, 7000\);/);
+});

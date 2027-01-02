@@ -64,10 +64,14 @@
       setup: {
         model: 'models/' + String(model || LIVE_MODELS[0]).replace(/^models\//, ''),
         generationConfig: {
-          responseModalities: ['AUDIO'],
+          responseModalities: ['AUDIO'], thinkingConfig: { thinkingBudget: 0 },
           speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice || 'Aoede' } } }
         },
         systemInstruction: { parts: [{ text: systemPrompt(language) }] },
+        realtimeInputConfig: { automaticActivityDetection: {
+          disabled: false, startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
+          endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
+          prefixPaddingMs: 20, silenceDurationMs: 400 } },
         inputAudioTranscription: {},
         outputAudioTranscription: {}
       }
@@ -134,10 +138,10 @@
     return out;
   }
 
-  function levelOf(float32) {
-    var peak = 0;
-    for (var i = 0; i < float32.length; i++) peak = Math.max(peak, Math.abs(float32[i]));
-    return Math.min(1, peak);
+  function levelOf(float32) { // RMS, same as desktop shared/protocol.js
+    if (!float32.length) return 0; var sum=0;
+    for (var i=0;i<float32.length;i++) sum+=float32[i]*float32[i];
+    return Math.min(1, Math.sqrt(sum/float32.length)*4);
   }
 
   var LIVE_CHUNK_MS = 32; // 31 chunks/s: avg batching delay 16ms (was 50ms at 100ms)
@@ -159,6 +163,10 @@
     });
     return out;
   }
+  function splitSentences(text){var s=String(text||'').trim();if(!s)return[];
+    var parts=s.match(/[^.!؟?\n]+[.!؟?\n]*/g)||[s],out=[],cur='';
+    parts.forEach(function(p){if(cur&&(cur.length>=40||cur.length+p.length>240)){out.push(cur.trim());cur=p;}else cur+=p;});
+    if(cur.trim())out.push(cur.trim());return out;}
   function ttsBody(text, voice, language) {
     return JSON.stringify({ contents: [{ role: 'user', parts: [{ text: String(text).slice(0, 4000) }] }],
       generationConfig: { responseModalities: ['AUDIO'],
@@ -402,7 +410,7 @@
     { id: 'qwen', name: 'Qwen', kind: 'openai', modeLabel: MODE_TYPED,
       desc: '✍ كتابة + صوت الجهاز — موديلات Qwen من Alibaba بحصة مجانية',
       baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
-      keyUrl: 'https://bailian.console.alibabacloud.com/', defaultModel: 'qwen-plus',
+      keyUrl: 'https://modelstudio.console.alibabacloud.com', defaultModel: 'qwen-plus',
       defaultVisionModel: 'qwen-vl-plus',
       warn: 'المفتاح مرتبط بمنطقة سنغافورة (العنوان الدولي) عشان الحصة المجانية.' }
   ];
@@ -506,7 +514,7 @@
   // "Get a key" links the native side may open externally.
   var KEY_URL_HOSTS = ['aistudio.google.com', 'console.groq.com', 'openrouter.ai',
     'console.mistral.ai', 'cloud.cerebras.ai', 'build.nvidia.com',
-    'bailian.console.alibabacloud.com'];
+    'modelstudio.console.alibabacloud.com'];
   function isAllowedKeyUrl(url) {
     try {
       var u = new URL(String(url));
@@ -842,7 +850,7 @@
     PLAYBACK_LEAD_MS: PLAYBACK_LEAD_MS,
     TTS_FALLBACK_MODELS: TTS_FALLBACK_MODELS,
     ttsModelsFrom: ttsModelsFrom,
-    ttsBody: ttsBody,
+    splitSentences: splitSentences, ttsBody: ttsBody,
     geminiAudioFrom: geminiAudioFrom,
     createPcmBatcher: createPcmBatcher,
     pcmChunksToWavBase64: pcmChunksToWavBase64,

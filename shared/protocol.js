@@ -12,7 +12,7 @@
     'gemini-3.1-flash-live-preview',
     'gemini-2.5-flash-native-audio-preview-12-2025',
     'gemini-2.5-flash-preview-native-audio-dialog',
-    'gemini-2.0-flash-live-001'
+    'gemini-3.8-live'
   ];
   const GEMINI_TYPED_MODEL = 'gemini-3.5-flash-lite';
   const GEMINI_TYPED_FALLBACKS = ['gemini-3.5-flash-lite', 'gemini-3.5-flash',
@@ -417,12 +417,16 @@
       setup: {
         model: 'models/' + model,
         generationConfig: {
-          responseModalities: ['AUDIO'],
+          responseModalities: ['AUDIO'], thinkingConfig: { thinkingBudget: 0 },
           speechConfig: {
             voiceConfig: { prebuiltVoiceConfig: { voiceName: voice || 'Aoede' } }
           }
         },
         systemInstruction: { parts: [{ text: systemInstruction(language) }] },
+        realtimeInputConfig: { automaticActivityDetection: {
+          disabled: false, startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
+          endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
+          prefixPaddingMs: 20, silenceDurationMs: 400 } },
         inputAudioTranscription: {},
         outputAudioTranscription: {}
       }
@@ -538,6 +542,10 @@
     const score = (n) => (/flash/i.test(n) ? 0 : 100) - (parseFloat((n.match(/(\d+\.\d+)/) || [0,0])[1]) * 10);
     return [...new Set(names.sort((a,b) => score(a)-score(b)).concat(TTS_FALLBACK_MODELS))];
   }
+  function splitSentences(text){const s=String(text||'').trim();if(!s)return[];
+    const parts=s.match(/[^.!؟?\n]+[.!؟?\n]*/g)||[s];const out=[];let cur='';
+    for(const p of parts){if(cur&&(cur.length>=40||cur.length+p.length>240)){out.push(cur.trim());cur=p;}else cur+=p;}
+    if(cur.trim())out.push(cur.trim());return out;}
   function buildTtsBody(text, voice, language) {
     return { contents: [{ role: 'user', parts: [{ text: String(text).slice(0, 4000) }] }],
       generationConfig: { responseModalities: ['AUDIO'],
@@ -556,7 +564,7 @@
     return null;
   }
   return { MODELS, LIVE_CHUNK_MS, PLAYBACK_LEAD_MS, TTS_FALLBACK_MODELS,
-           ttsModelsFrom, buildTtsBody, extractGeminiAudio, GEMINI_TYPED_MODEL, GEMINI_TYPED_FALLBACKS, VOICES, PROVIDERS, LIVE_LABEL, TYPED_LABEL,
+           ttsModelsFrom, splitSentences, buildTtsBody, extractGeminiAudio, GEMINI_TYPED_MODEL, GEMINI_TYPED_FALLBACKS, VOICES, PROVIDERS, LIVE_LABEL, TYPED_LABEL,
            providerById, resolveProviderId, providerStatusText, autoSwitchOrder,
            modelsFromResponse, preferFreeModels, liveModelsFrom, geminiTextModelsFrom, geminiTypedChain, isModelUnavailable, modelDescAr,
            systemInstruction, canUseVision, normalizeImageMime, cleanBase64, visionModelFor, visionHintAr, validateAttachment,

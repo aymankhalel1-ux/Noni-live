@@ -70,7 +70,7 @@ public class MainActivity extends Activity {
     private static final Set<String> KEY_URL_HOSTS = new HashSet<>(Arrays.asList(
             "aistudio.google.com", "console.groq.com", "openrouter.ai",
             "console.mistral.ai", "cloud.cerebras.ai", "build.nvidia.com",
-            "bailian.console.alibabacloud.com"));
+            "modelstudio.console.alibabacloud.com"));
     // Request cap fits a 15MB video as base64 (~20MB) plus history; the
     // response cap is separate and much smaller.
     private static final int MAX_REQUEST_CHARS = 24 * 1024 * 1024;
