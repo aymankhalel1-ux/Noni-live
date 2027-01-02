@@ -37,6 +37,11 @@ let playHead = 0, playSources = [];
 let candidates = [], modelTryIndex = 0;
 let curUserBubble = null, curNoniBubble = null;
 let history = []; /* تاريخ الدردشة المكتوبة */
+/* عدّادات قياس الصوت (0.1.14): أرقام من الجهاز نفسه قبل أي تغيير */
+const diag = { liveConnectMs: null, liveFirstAudioMs: null, liveTurnMs: null,
+  liveUnderruns: 0, ttsFirstSoundMs: null, ttsGapsMs: [] };
+let diagConnectAt = 0, diagReadyAt = 0, diagLastVoiceAt = 0, diagTurnArmed = false;
+function renderDiag() { const el = $('diagText'); if (el) el.textContent = P.diagText(diag); }
 
 function setStatus(t) { els.status.textContent = t; }
 function bubble(kind, text) {
@@ -498,6 +503,7 @@ async function connect() {
   const key = await window.noni.getKey('gemini');
   if (!key) { els.settings.hidden = false; setStatus('محتاجة مفتاح Gemini الأول'); return false; }
   if (ws && wsReady) return true;
+  diagConnectAt = performance.now(); diagReadyAt = 0;
   candidates = geminiCandidates();
   modelTryIndex = 0;
   return connectWithModel(key);
@@ -550,6 +556,9 @@ function connectWithModel(key, plainRetry) {
       catch { return; }
       if (msg.setupComplete) {
         wsReady = true; settled = true; clearTimeout(timer);
+        diagReadyAt = performance.now();
+        if (diagConnectAt) diag.liveConnectMs = diagReadyAt - diagConnectAt;
+        renderDiag();
         setStatus(talking ? 'بيسمعك دلوقتي، اتكلم' : 'متصلة — اكتب أو دوس ابدأ الكلام');
         resolve(true);
         return;
@@ -561,7 +570,7 @@ function connectWithModel(key, plainRetry) {
       if (sc.outputTranscription && sc.outputTranscription.text) appendBubble('noni', sc.outputTranscription.text);
       const parts = (sc.modelTurn && sc.modelTurn.parts) || [];
       for (const part of parts) {
-        if (part.inlineData && part.inlineData.data) playPcm24k(part.inlineData.data);
+        if (part.inlineData && part.inlineData.data) playPcm24k(part.inlineData.data, 24000, { live: true });
         if (part.text) appendBubble('noni', part.text);
       }
       if (sc.turnComplete) endTurn();
@@ -623,6 +632,7 @@ async function speakReply(text, btn) {
   if (btn) btn.textContent = '⏳ بيجهز الصوت…';
   try {
     const chunks=P.splitSentences(clean.slice(0,4000));
+    const ttsT0=performance.now(); diag.ttsGapsMs=[];
     let nextP=window.noni.geminiTts({text:chunks[0],voice:cfg.voice,language:'ar',ttsModel:cfg.ttsModel||''});
     for(let i=0;i<chunks.length;i++){
       const r=await nextP; if(seq!==geminiTtsSeq) return;
@@ -630,7 +640,14 @@ async function speakReply(text, btn) {
       if(r.modelUsed&&cfg.ttsModel!==r.modelUsed){cfg.ttsModel=r.modelUsed; if(window.noni.saveConfig)window.noni.saveConfig(cfg);}
       if(i+1<chunks.length) nextP=window.noni.geminiTts({text:chunks[i+1],voice:cfg.voice,language:'ar',ttsModel:cfg.ttsModel||''});
       if(btn)btn.textContent='⏹ وقّف القراءة';
-      await new Promise(res=>{playEndedCb=res; playPcm24k(r.audio,r.sampleRate||24000);});
+      /* جدولة فورية أول ما المقطع يوصل — مش انتظار نهاية اللي قبله */
+      const sched=playPcm24k(r.audio,r.sampleRate||24000,{tts:true,joinGapMs:i?P.TTS_JOIN_GAP_MS:0});
+      if(sched){
+        if(i===0) diag.ttsFirstSoundMs=(performance.now()-ttsT0)+Math.max(0,(sched.start-playCtx.currentTime)*1000);
+        else if(sched.gapMs!=null) diag.ttsGapsMs.push(sched.gapMs);
+        renderDiag();
+      }
+      if(i===chunks.length-1) await new Promise(res=>{playEndedCb=res;});
       if(seq!==geminiTtsSeq) return;
     }
     resetReadBtn(); return;
@@ -986,6 +1003,7 @@ async function startMic() {
     const process = (samples) => {
       if (!audioCtx) return; /* رسائل متأخرة بعد الإيقاف */
       const now = performance.now();
+      if (talking && P.levelOf(samples) > 0.12) { diagLastVoiceAt = now; diagTurnArmed = true; }
       if (now - lastLevelAt >= 100) { /* مؤشر المستوى 10 مرات/ثانية بس */
         lastLevelAt = now;
         els.level.style.width = Math.round(P.levelOf(samples) * 100) + '%';
@@ -1031,6 +1049,7 @@ registerProcessor('cap',Cap)`;
       captureNode.port.onmessage = (e) => { /* PCM16 جاهز من الـWorklet: 31 رسالة/ثانية */
         if (!audioCtx) return;
         const now=performance.now();
+        if(e.data.level>0.12&&talking){diagLastVoiceAt=now;diagTurnArmed=true;}
         if(now-lastLevelAt>=100){lastLevelAt=now;els.level.style.width=Math.round(e.data.level*100)+'%';}
         if(talking&&ws&&wsReady) ws.send(JSON.stringify(P.buildAudioChunk(
           P.bytesToBase64(new Uint8Array(e.data.pcm.buffer)))));
@@ -1062,17 +1081,35 @@ function stopMic() {
 function ensurePlayCtx(){ if(!playCtx) playCtx=new AudioContext({sampleRate:24000,latencyHint:'interactive'});
   if(playCtx.state==='suspended') playCtx.resume(); return playCtx; }
 let playEndedCb=null;
-function playPcm24k(b64, rate) {
+function playPcm24k(b64, rate, opts) {
+  opts = opts || {};
   ensurePlayCtx();
   const bytes = P.base64ToBytes(b64);
   const int16 = new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2));
-  const float = P.pcm16ToFloat(int16);
+  let float = P.pcm16ToFloat(int16);
+  if (opts.tts) float = P.processTtsSamples(float, rate || 24000).samples;
+  if (!float.length) return null;
   const buffer = playCtx.createBuffer(1, float.length, rate || 24000);
   buffer.copyToChannel(float, 0);
   const src = playCtx.createBufferSource();
   src.buffer = buffer; src.connect(playCtx.destination);
   const now = playCtx.currentTime;
+  const prevEnd = playHead;
+  let gapMs = null;
+  if (opts.live) {
+    if (diagReadyAt && diag.liveFirstAudioMs == null) {
+      diag.liveFirstAudioMs = performance.now() - diagReadyAt; renderDiag();
+    }
+    if (diagTurnArmed && diagLastVoiceAt) {
+      diag.liveTurnMs = performance.now() - diagLastVoiceAt;
+      diagTurnArmed = false; renderDiag();
+    }
+    if (prevEnd && prevEnd < now - 0.02 && playSources.length) { diag.liveUnderruns++; renderDiag(); }
+  }
   if (playHead < now) playHead = now + P.PLAYBACK_LEAD_MS / 1000;
+  else if (opts.joinGapMs) playHead += opts.joinGapMs / 1000;
+  if (opts.tts && prevEnd) gapMs = Math.max(0, (playHead - prevEnd) * 1000);
+  const startAt = playHead;
   src.start(playHead);
   playHead += buffer.duration;
   playSources.push(src);
@@ -1082,6 +1119,7 @@ function playPcm24k(b64, rate) {
     if (!playSources.length) { document.body.classList.remove('speaking');
       if (playEndedCb) { const cb=playEndedCb; playEndedCb=null; cb(); } }
   };
+  return { start: startAt, end: playHead, gapMs };
 }
 function stopPlayback() {
   playSources.forEach((s) => { try { s.stop(); } catch {} });
@@ -1199,7 +1237,14 @@ async function previewGeminiVoice() {
 }
 
 /* ---------- أزرار الإعدادات ---------- */
-$('settingsBtn').onclick = () => openSettingsFor(cfg.provider);
+$('settingsBtn').onclick = () => { openSettingsFor(cfg.provider); renderDiag(); };
+const diagCopyBtn = $('diagCopyBtn');
+if (diagCopyBtn) diagCopyBtn.onclick = async () => {
+  renderDiag();
+  try { await navigator.clipboard.writeText(P.diagText(diag)); diagCopyBtn.textContent = 'اتنسخت ✅'; }
+  catch { diagCopyBtn.textContent = 'انسخ النص اللي فوق يدوياً'; }
+  setTimeout(() => { diagCopyBtn.textContent = 'انسخ أرقام القياس'; }, 2000);
+};
 $('closeSettingsBtn').onclick = () => { els.settings.hidden = true; };
 $('voicePreviewBtn').onclick = previewGeminiVoice;
 $('ttsPreviewBtn').onclick = () => {

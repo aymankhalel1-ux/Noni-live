@@ -538,6 +538,59 @@
     const score = (n) => (/flash/i.test(n) ? 0 : 100) - (parseFloat((n.match(/(\d+\.\d+)/) || [0,0])[1]) * 10);
     return [...new Set(names.sort((a,b) => score(a)-score(b)).concat(TTS_FALLBACK_MODELS))];
   }
+
+  /* إصلاح وصلات قراءة الرد (0.1.14): كل جملة بتتولد لوحدها، فبنقص
+     صمت أولها وآخرها، نطبّع مستوى الصوت، ونعمل fade قصير عند الوصلة
+     عشان ما نسمعش طقة ولا فجوة طويلة بين الجمل. */
+  const TTS_JOIN_GAP_MS = 80;
+  const TTS_FADE_MS = 8;
+  function processTtsSamples(input, rate, opts) {
+    const o = opts || {};
+    const sr = rate || 24000;
+    const src = input || new Float32Array(0);
+    const threshold = o.threshold != null ? o.threshold : 0.012;
+    const pad = Math.round(sr * (o.padMs != null ? o.padMs : 25) / 1000);
+    let first = -1, last = -1;
+    for (let i = 0; i < src.length; i++) if (Math.abs(src[i]) >= threshold) { first = i; break; }
+    if (first < 0) return { samples: new Float32Array(0), trimmedHeadMs: Math.round(src.length*1000/sr),
+      trimmedTailMs: 0, gain: 1, rmsBefore: 0, rmsAfter: 0, durationMs: 0 };
+    for (let i = src.length - 1; i >= first; i--) if (Math.abs(src[i]) >= threshold) { last = i; break; }
+    const from = Math.max(0, first - pad), to = Math.min(src.length, last + 1 + pad);
+    const out = new Float32Array(to - from);
+    let sum = 0, peak = 0;
+    for (let i = first; i <= last; i++) { const v = src[i]; sum += v * v; if (Math.abs(v) > peak) peak = Math.abs(v); }
+    const rms = Math.sqrt(sum / Math.max(1, last - first + 1));
+    const target = o.targetRms != null ? o.targetRms : 0.12;
+    let gain = rms > 0 ? target / rms : 1;
+    gain = Math.max(0.35, Math.min(4, gain));
+    if (peak * gain > 0.95) gain = 0.95 / peak;
+    const fade = Math.min(Math.round(sr * (o.fadeMs != null ? o.fadeMs : TTS_FADE_MS) / 1000),
+      Math.floor(out.length / 2));
+    for (let i = 0; i < out.length; i++) {
+      let g = gain;
+      if (fade > 0 && i < fade) { const x = i / fade; g *= 0.5 - 0.5 * Math.cos(Math.PI * x); }
+      if (fade > 0 && i >= out.length - fade) { const x = (out.length - 1 - i) / fade; g *= 0.5 - 0.5 * Math.cos(Math.PI * x); }
+      out[i] = Math.max(-1, Math.min(1, src[from + i] * g));
+    }
+    return { samples: out, trimmedHeadMs: Math.round(from*1000/sr),
+      trimmedTailMs: Math.round((src.length-to)*1000/sr), gain,
+      rmsBefore: rms, rmsAfter: rms * gain, durationMs: Math.round(out.length*1000/sr) };
+  }
+  /* نص عدّادات القياس في الإعدادات — أرقام من جهاز المستخدم نفسه */
+  function diagText(d) {
+    d = d || {};
+    const ms = (v) => (v == null || !isFinite(v)) ? 'لسه ما اتقاسش' : Math.round(v) + ' مللي ثانية';
+    const gaps = (d.ttsGapsMs || []).length ? d.ttsGapsMs.map((g) => Math.round(g)).join('، ') + ' مللي ثانية' : 'لسه ما اتقاستش';
+    return [
+      'عدّادات قياس الصوت (نوني لايف):',
+      '• زمن اتصال Gemini Live: ' + ms(d.liveConnectMs),
+      '• أول صوت Live بعد الاتصال: ' + ms(d.liveFirstAudioMs),
+      '• زمن رد الدور (من آخر كلامك لأول صوت الرد): ' + ms(d.liveTurnMs),
+      '• مرات فراغ بفر الصوت (تقطيع): ' + (d.liveUnderruns || 0),
+      '• أول صوت في قراءة الرد المكتوب: ' + ms(d.ttsFirstSoundMs),
+      '• فجوات بين جمل القراءة: ' + gaps,
+    ].join('\n');
+  }
   function splitSentences(text){const s=String(text||'').trim();if(!s)return[];
     const parts=s.match(/[^.!؟?\n]+[.!؟?\n]*/g)||[s];const out=[];let cur='';
     for(const p of parts){if(cur&&(cur.length>=40||cur.length+p.length>240)){out.push(cur.trim());cur=p;}else cur+=p;}
@@ -560,7 +613,7 @@
     return null;
   }
   return { MODELS, LIVE_CHUNK_MS, PLAYBACK_LEAD_MS, TTS_FALLBACK_MODELS,
-           ttsModelsFrom, splitSentences, buildTtsBody, extractGeminiAudio, GEMINI_TYPED_MODEL, GEMINI_TYPED_FALLBACKS, VOICES, PROVIDERS, LIVE_LABEL, TYPED_LABEL,
+           ttsModelsFrom, splitSentences, processTtsSamples, diagText, TTS_JOIN_GAP_MS, TTS_FADE_MS, buildTtsBody, extractGeminiAudio, GEMINI_TYPED_MODEL, GEMINI_TYPED_FALLBACKS, VOICES, PROVIDERS, LIVE_LABEL, TYPED_LABEL,
            providerById, resolveProviderId, providerStatusText, autoSwitchOrder,
            modelsFromResponse, preferFreeModels, liveModelsFrom, geminiTextModelsFrom, geminiTypedChain, isModelUnavailable, modelDescAr,
            systemInstruction, canUseVision, normalizeImageMime, cleanBase64, visionModelFor, visionHintAr, validateAttachment,

@@ -456,3 +456,14 @@ test('0.1.13 android plain setup, cache, plain retry, TTS parse, history', () =>
   assert.match(app, /history = history\.slice\(-12\)/);
   assert.doesNotMatch(app, /var wait = setInterval/);
 });
+
+test('0.1.14 android TTS joins + diag counters, no VAD/thinking', () => {
+  const app = fs.readFileSync(path.join(root,'android/app/src/main/assets/app.js'),'utf8');
+  assert.match(app, /processTtsSamples/);
+  assert.match(app, /joinGapMs: i \? P\.TTS_JOIN_GAP_MS : 0/);
+  assert.match(app, /diag\.ttsGapsMs\.push/);
+  assert.match(app, /diag\.liveConnectMs/);
+  assert.doesNotMatch(app, /thinkingBudget|realtimeInputConfig/);
+  const html = fs.readFileSync(path.join(root,'android/app/src/main/assets/index.html'),'utf8');
+  assert.match(html, /id="diagText"/); assert.match(html, /id="diagCopyBtn"/);
+});

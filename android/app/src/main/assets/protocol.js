@@ -159,6 +159,49 @@
     });
     return out;
   }
+
+  var TTS_JOIN_GAP_MS = 80;
+  var TTS_FADE_MS = 8;
+  function processTtsSamples(input, rate, opts) {
+    var o = opts || {}, sr = rate || 24000, src = input || new Float32Array(0);
+    var threshold = o.threshold != null ? o.threshold : 0.012;
+    var pad = Math.round(sr * (o.padMs != null ? o.padMs : 25) / 1000);
+    var first = -1, last = -1, i;
+    for (i = 0; i < src.length; i++) if (Math.abs(src[i]) >= threshold) { first = i; break; }
+    if (first < 0) return { samples: new Float32Array(0), trimmedHeadMs: Math.round(src.length*1000/sr),
+      trimmedTailMs: 0, gain: 1, rmsBefore: 0, rmsAfter: 0, durationMs: 0 };
+    for (i = src.length - 1; i >= first; i--) if (Math.abs(src[i]) >= threshold) { last = i; break; }
+    var from = Math.max(0, first - pad), to = Math.min(src.length, last + 1 + pad);
+    var out = new Float32Array(to - from), sum = 0, peak = 0;
+    for (i = first; i <= last; i++) { sum += src[i]*src[i]; if (Math.abs(src[i]) > peak) peak = Math.abs(src[i]); }
+    var rms = Math.sqrt(sum / Math.max(1, last - first + 1));
+    var target = o.targetRms != null ? o.targetRms : 0.12;
+    var gain = rms > 0 ? target / rms : 1;
+    gain = Math.max(0.35, Math.min(4, gain));
+    if (peak * gain > 0.95) gain = 0.95 / peak;
+    var fade = Math.min(Math.round(sr * (o.fadeMs != null ? o.fadeMs : TTS_FADE_MS) / 1000), Math.floor(out.length/2));
+    for (i = 0; i < out.length; i++) {
+      var g = gain;
+      if (fade > 0 && i < fade) { var x = i/fade; g *= 0.5 - 0.5*Math.cos(Math.PI*x); }
+      if (fade > 0 && i >= out.length - fade) { var y = (out.length-1-i)/fade; g *= 0.5 - 0.5*Math.cos(Math.PI*y); }
+      out[i] = Math.max(-1, Math.min(1, src[from+i] * g));
+    }
+    return { samples: out, trimmedHeadMs: Math.round(from*1000/sr),
+      trimmedTailMs: Math.round((src.length-to)*1000/sr), gain: gain,
+      rmsBefore: rms, rmsAfter: rms*gain, durationMs: Math.round(out.length*1000/sr) };
+  }
+  function diagText(d) {
+    d = d || {};
+    function ms(v) { return (v == null || !isFinite(v)) ? 'لسه ما اتقاسش' : Math.round(v) + ' مللي ثانية'; }
+    var gaps = (d.ttsGapsMs || []).length ? d.ttsGapsMs.map(function(g){return Math.round(g);}).join('، ') + ' مللي ثانية' : 'لسه ما اتقاستش';
+    return ['عدّادات قياس الصوت (نوني لايف):',
+      '• زمن اتصال Gemini Live: ' + ms(d.liveConnectMs),
+      '• أول صوت Live بعد الاتصال: ' + ms(d.liveFirstAudioMs),
+      '• زمن رد الدور (من آخر كلامك لأول صوت الرد): ' + ms(d.liveTurnMs),
+      '• مرات فراغ بفر الصوت (تقطيع): ' + (d.liveUnderruns || 0),
+      '• أول صوت في قراءة الرد المكتوب: ' + ms(d.ttsFirstSoundMs),
+      '• فجوات بين جمل القراءة: ' + gaps].join('\n');
+  }
   function splitSentences(text){var s=String(text||'').trim();if(!s)return[];
     var parts=s.match(/[^.!؟?\n]+[.!؟?\n]*/g)||[s],out=[],cur='';
     parts.forEach(function(p){if(cur&&(cur.length>=40||cur.length+p.length>240)){out.push(cur.trim());cur=p;}else cur+=p;});
@@ -846,7 +889,8 @@
     PLAYBACK_LEAD_MS: PLAYBACK_LEAD_MS,
     TTS_FALLBACK_MODELS: TTS_FALLBACK_MODELS,
     ttsModelsFrom: ttsModelsFrom,
-    splitSentences: splitSentences, ttsBody: ttsBody,
+    splitSentences: splitSentences, processTtsSamples: processTtsSamples, diagText: diagText,
+    TTS_JOIN_GAP_MS: TTS_JOIN_GAP_MS, TTS_FADE_MS: TTS_FADE_MS, ttsBody: ttsBody,
     geminiAudioFrom: geminiAudioFrom,
     createPcmBatcher: createPcmBatcher,
     pcmChunksToWavBase64: pcmChunksToWavBase64,

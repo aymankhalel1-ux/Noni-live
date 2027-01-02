@@ -332,3 +332,41 @@ test('0.1.13 plain Live setup restored + sentence TTS + worklet batching', () =>
   assert.match(app, /\}, 20000\);/);
   assert.match(app, /connectWithModel\(key, true\)/);
 });
+
+test('0.1.14 TTS joins: silence trimmed, fade kills click, loudness normalized, gap measured', () => {
+  const sr = 24000;
+  const mk = (amp, headMs, tailMs, bodyMs) => {
+    const n = Math.round(sr*(headMs+bodyMs+tailMs)/1000), a = new Float32Array(n);
+    const from = Math.round(sr*headMs/1000), to = from + Math.round(sr*bodyMs/1000);
+    for (let i=from;i<to;i++) a[i] = amp * Math.sin(2*Math.PI*440*i/sr);
+    return a;
+  };
+  // جملتين بمستوى مختلف وصمت 300ms حوالين كل واحدة (زي قياس الفيديو)
+  const c1 = P.processTtsSamples(mk(0.05,300,300,800), sr);
+  const c2 = P.processTtsSamples(mk(0.5,300,300,800), sr);
+  assert.ok(c1.trimmedHeadMs > 250 && c1.trimmedTailMs > 250, 'silence trimmed');
+  assert.ok(c1.durationMs < 900 && c2.durationMs < 900, 'chunk back to body+pad');
+  // الفجوة الفعلية بين الجمل = وقفة مقصودة 80ms بدل ~600ms صمت ملحوم
+  const oldGapMs = 300 + 300, newGapMs = P.TTS_JOIN_GAP_MS + 25 + 25;
+  assert.ok(newGapMs <= 130 && newGapMs < oldGapMs / 4, `gap ${oldGapMs} -> ${newGapMs}ms`);
+  // fade: أول وآخر عينة قريبين من الصفر = مفيش طقة
+  assert.ok(Math.abs(c1.samples[0]) < 0.001 && Math.abs(c1.samples[c1.samples.length-1]) < 0.001);
+  assert.ok(Math.abs(c2.samples[0]) < 0.001);
+  // تطبيع: RMS الجملتين بقى متقارب رغم فرق 10x في الأصل
+  assert.ok(Math.abs(c1.rmsAfter - c2.rmsAfter) / c2.rmsAfter < 0.35,
+    `rms ${c1.rmsAfter} vs ${c2.rmsAfter}`);
+  const peak = Math.max(...c2.samples.map(Math.abs));
+  assert.ok(peak <= 0.96, 'peak ceiling');
+  // صمت كامل ما بيكسرش
+  assert.equal(P.processTtsSamples(new Float32Array(sr), sr).samples.length, 0);
+  // جدولة فورية + عدّادات في النسختين، من غير VAD/thinking
+  const app = fs.readFileSync(path.join(root,'src/app.js'),'utf8');
+  assert.match(app, /joinGapMs:i\?P\.TTS_JOIN_GAP_MS:0/);
+  assert.match(app, /diag\.ttsGapsMs\.push/);
+  assert.match(app, /diag\.liveTurnMs/);
+  assert.doesNotMatch(app, /thinkingBudget|realtimeInputConfig/);
+  const html = fs.readFileSync(path.join(root,'src/index.html'),'utf8');
+  assert.match(html, /id="diagText"/); assert.match(html, /id="diagCopyBtn"/);
+  const txt = P.diagText({liveConnectMs:900, liveTurnMs:700, ttsFirstSoundMs:1200, ttsGapsMs:[80,95]});
+  assert.match(txt, /900 مللي ثانية/); assert.match(txt, /80، 95/);
+});

@@ -562,20 +562,41 @@
 
   // ---- audio playback (24kHz chunks) --------------------------------------
   var playCtx = null, nextPlayTime = 0, playSources = [], playEndedCb = null;
+  /* عدّادات قياس الصوت (0.1.14) */
+  var diag = { liveConnectMs: null, liveFirstAudioMs: null, liveTurnMs: null,
+    liveUnderruns: 0, ttsFirstSoundMs: null, ttsGapsMs: [] };
+  var diagConnectAt = 0, diagReadyAt = 0, diagLastVoiceAt = 0, diagTurnArmed = false;
+  function renderDiag() { var el = $('diagText'); if (el) el.textContent = P.diagText(diag); }
   function ensurePlayCtx() {
     if (!playCtx) playCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000, latencyHint: 'interactive' });
     if (playCtx.state === 'suspended') playCtx.resume();
     return playCtx;
   }
-  function playPcm24k(base64, rate) {
+  function playPcm24k(base64, rate, opts) {
+    opts = opts || {};
     var ctx = ensurePlayCtx();
     var floats = P.pcm16Base64ToFloat32(base64);
+    if (opts.tts) floats = P.processTtsSamples(floats, rate || 24000).samples;
+    if (!floats.length) return null;
     var buffer = ctx.createBuffer(1, floats.length, rate || 24000);
     buffer.copyToChannel(floats, 0);
     var src = ctx.createBufferSource();
     src.buffer = buffer;
     src.connect(ctx.destination);
-    var start = Math.max(ctx.currentTime + (P.PLAYBACK_LEAD_MS||10)/1000, nextPlayTime);
+    var prevEnd = nextPlayTime, gapMs = null;
+    if (opts.live) {
+      if (diagReadyAt && diag.liveFirstAudioMs == null) {
+        diag.liveFirstAudioMs = performance.now() - diagReadyAt; renderDiag();
+      }
+      if (diagTurnArmed && diagLastVoiceAt) {
+        diag.liveTurnMs = performance.now() - diagLastVoiceAt;
+        diagTurnArmed = false; renderDiag();
+      }
+      if (prevEnd && prevEnd < ctx.currentTime - 0.02 && playSources.length) { diag.liveUnderruns++; renderDiag(); }
+    }
+    var start = Math.max(ctx.currentTime + (P.PLAYBACK_LEAD_MS||10)/1000,
+      nextPlayTime + (opts.joinGapMs && nextPlayTime > ctx.currentTime ? opts.joinGapMs/1000 : 0));
+    if (opts.tts && prevEnd) gapMs = Math.max(0, (start - prevEnd) * 1000);
     src.start(start);
     nextPlayTime = start + buffer.duration;
     playSources.push(src);
@@ -585,6 +606,7 @@
       if (!playSources.length) { if (session) setStatus('بيسمعك دلوقتي، اتكلم', 'listening');
         if (playEndedCb) { var cb=playEndedCb; playEndedCb=null; cb(); } }
     };
+    return { start: start, end: nextPlayTime, gapMs: gapMs };
   }
   function stopPlayback() {
     playSources.forEach(function (s) { try { s.stop(); } catch (e) {} });
@@ -796,6 +818,7 @@
       });
       return chain;
     }
+    var ttsT0 = performance.now(); diag.ttsGapsMs = [];
     modelsP.then(function (models) {
       var chunks = P.splitSentences(text);
       var nextP = fetchChunk(models, chunks[0]);
@@ -805,10 +828,18 @@
           if (seq !== geminiTtsSeq) return;
           if (i + 1 < chunks.length) nextP = fetchChunk(models, chunks[i + 1]);
           if (ttsBtn) ttsBtn.textContent = '⏹ وقّف الصوت';
-          return new Promise(function (res) {
-            playEndedCb = res;
-            playPcm24k(audio.data, audio.sampleRate || 24000);
-          }).then(function () { return step(i + 1); });
+          /* جدولة فورية أول ما المقطع يوصل — مش انتظار نهاية اللي قبله */
+          var sched = playPcm24k(audio.data, audio.sampleRate || 24000,
+            { tts: true, joinGapMs: i ? P.TTS_JOIN_GAP_MS : 0 });
+          if (sched) {
+            if (i === 0) diag.ttsFirstSoundMs = (performance.now() - ttsT0) +
+              Math.max(0, (sched.start - playCtx.currentTime) * 1000);
+            else if (sched.gapMs != null) diag.ttsGapsMs.push(sched.gapMs);
+            renderDiag();
+          }
+          if (i < chunks.length - 1) return step(i + 1);
+          return new Promise(function (res) { playEndedCb = res; })
+            .then(function () { return step(i + 1); });
         });
       };
       return step(0);
@@ -908,7 +939,11 @@
       var levelData = new Float32Array(analyser.fftSize);
       var levelTimer = setInterval(function () {
         analyser.getFloatTimeDomainData(levelData);
-        $('level').style.width = Math.round(P.levelOf(levelData) * 100) + '%';
+        var lv = P.levelOf(levelData);
+        if (lv > 0.12 && typeof talking !== 'undefined' && talking) {
+          diagLastVoiceAt = performance.now(); diagTurnArmed = true;
+        }
+        $('level').style.width = Math.round(lv * 100) + '%';
       }, 90);
       micStream._levelTimer = levelTimer;
 
@@ -989,6 +1024,7 @@
     // connect with the cached/chosen model now, refresh the list in the
     // background for next time.
     ensurePlayCtx(); /* تجهيز التشغيل قبل أول رد */
+    diagConnectAt = performance.now(); diagReadyAt = 0;
     var p = connectWithModel(key, opts, 0, null);
     p.then(function () {
       var fresh = settings.liveModelsAt && (Date.now()-settings.liveModelsAt < 24*3600*1000)
@@ -1036,6 +1072,9 @@
           if (!msg) return;
           if (msg.setupComplete) {
             if (session && session.ws === ws) session.ready = true;
+            diagReadyAt = performance.now();
+            if (diagConnectAt) diag.liveConnectMs = diagReadyAt - diagConnectAt;
+            renderDiag();
             if (!settled) {
               settled = true;
               clearTimeout(timer);
@@ -1084,7 +1123,7 @@
     }
     var parts = (sc.modelTurn && sc.modelTurn.parts) || [];
     parts.forEach(function (part) {
-      if (part.inlineData && part.inlineData.data) playPcm24k(part.inlineData.data);
+      if (part.inlineData && part.inlineData.data) playPcm24k(part.inlineData.data, 24000, { live: true });
       if (part.text) {
         if (!pendingNoniBubble) pendingNoniBubble = bubble('', 'noni');
         appendBubbleText(pendingNoniBubble, part.text);
@@ -1624,6 +1663,17 @@
     $('settings').classList.toggle('open');
     $('settings').scrollTop = 0;
     refreshPicker();
+    renderDiag();
+  });
+  var diagCopyBtn = $('diagCopyBtn');
+  if (diagCopyBtn) diagCopyBtn.addEventListener('click', function () {
+    renderDiag();
+    var done = function () { diagCopyBtn.textContent = 'اتنسخت ✅';
+      setTimeout(function () { diagCopyBtn.textContent = 'انسخ أرقام القياس'; }, 2000); };
+    if (navigator.clipboard && navigator.clipboard.writeText)
+      navigator.clipboard.writeText(P.diagText(diag)).then(done, function () {
+        diagCopyBtn.textContent = 'انسخ النص اللي فوق يدوياً'; });
+    else diagCopyBtn.textContent = 'انسخ النص اللي فوق يدوياً';
   });
   $('closeSettings').addEventListener('click', function () {
     saveSettingsLocal();
