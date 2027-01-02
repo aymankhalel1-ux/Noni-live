@@ -3,10 +3,15 @@ const P = window.LiveProtocol;
 const $ = (id) => document.getElementById(id);
 const els = {
   status: $('status'), level: $('level'), talk: $('talkBtn'), chat: $('chat'),
-  input: $('textInput'), settings: $('settings'),
-  modelBtn: $('modelBtn'), modelBtnName: $('modelBtnName'), modelBtnModel: $('modelBtnModel'),
+  input: $('textInput'), settings: $('settings'), version: $('versionSpan'),
+  modelBtn: $('modelBtn'), modelBtnName: $('modelBtnName'), modelBtnMode: $('modelBtnMode'),
+  modelBtnModel: $('modelBtnModel'),
   modelMenu: $('modelMenu'), autoSwitch: $('autoSwitch'), autoSwitchSettings: $('autoSwitchSettings'),
   providerSettings: $('providerSettings'),
+  attachBtn: $('attachBtn'), attachMenu: $('attachMenu'), attachPreview: $('attachPreview'),
+  attachHint: $('attachHint'), dictateBtn: $('dictateBtn'),
+  imageInput: $('imageInput'), videoInput: $('videoInput'), fileInput: $('fileInput'),
+  sendBtn: $('sendBtn'), cancelBtn: $('cancelBtn'),
   voice: $('voice'), voicePreviewResult: $('voicePreviewResult'), ttsVoice: $('ttsVoice'),
   language: $('language'), mic: $('mic'), micResult: $('micResult')
 };
@@ -15,16 +20,19 @@ const refs = {};
 
 let cfg = {
   provider: 'gemini', autoSwitch: false,
-  models: {}, dynamicModels: {}, openaiBaseUrl: 'https://api.openai.com/v1',
+  models: {}, dynamicModels: {}, providerStatus: {}, baseUrls: {},
   voice: 'Aoede', ttsVoice: '', language: 'ar', micId: ''
 };
 for (const d of P.PROVIDERS) cfg.models[d.id] = { model: d.defaultModels[0] || '', manual: '' };
 let hasKeys = {};
 for (const d of P.PROVIDERS) hasKeys[d.id] = false;
-let ws = null, wsReady = false, talking = false;
+let ws = null, wsReady = false, talking = false, wsIntentionalClose = false;
+let pendingAttachment = null, pendingPreviewUrl = '';
+let requestPending = false, currentRequestId = null;
+let dictating = false, dictateStop = null;
 let micStream = null, audioCtx = null, captureNode = null, captureGain = null, playCtx = null;
 let playHead = 0, playSources = [];
-let candidates = [], modelTryIndex = 0, pendingText = null;
+let candidates = [], modelTryIndex = 0;
 let curUserBubble = null, curNoniBubble = null;
 let history = []; /* تاريخ الدردشة المكتوبة */
 
@@ -63,22 +71,36 @@ function keyStatusText(id) {
     ? 'مفتاح ' + def.name + ' محفوظ مشفر على جهازك ✅'
     : 'لسه مفيش مفتاح ' + def.name + ' محفوظ';
 }
+function providerStateText(id) {
+  return P.providerStatusText((cfg.providerStatus || {})[id], hasKeys[id]);
+}
+async function persistProviderStatus() {
+  try { await window.noni.saveSettings({ providerStatus: cfg.providerStatus }); } catch {}
+}
+function setProviderStatus(id, status) {
+  cfg.providerStatus = { ...(cfg.providerStatus || {}), [id]: status };
+  persistProviderStatus();
+  refreshKeyStatuses();
+}
 function refreshKeyStatuses(secure) {
   for (const d of P.PROVIDERS) {
     const r = refs[d.id];
     if (!r) continue;
-    r.status.textContent = keyStatusText(d.id)
+    r.status.textContent = keyStatusText(d.id) + ' — الحالة: ' + providerStateText(d.id)
       + (secure === false && d.id === 'gemini' ? ' (تنبيه: التخزين الآمن غير متاح على الجهاز ده)' : '');
-    r.sumKey.textContent = hasKeys[d.id] ? 'المفتاح محفوظ ✅' : 'من غير مفتاح';
+    r.sumKey.textContent = providerStateText(d.id);
   }
   renderPicker();
+  updateAttachState();
 }
 
 /* ---------- قائمة اختيار الموديل في الواجهة ---------- */
 function renderPicker() {
   const def = P.providerById(cfg.provider) || P.PROVIDERS[0];
   els.modelBtnName.textContent = def.name;
+  els.modelBtnMode.textContent = def.modeLabel;
   els.modelBtnModel.textContent = selectedModel(def.id);
+  els.modelBtnModel.title = selectedModel(def.id);
   els.modelMenu.innerHTML = '';
   for (const d of P.PROVIDERS) {
     const b = document.createElement('button');
@@ -87,22 +109,21 @@ function renderPicker() {
     const check = document.createElement('span');
     check.className = 'check'; check.textContent = d.id === cfg.provider ? '✓' : '';
     const body = document.createElement('span');
+    body.className = 'mBody';
     const name = document.createElement('span');
     name.className = 'mName'; name.textContent = d.name;
+    const mode = document.createElement('span');
+    mode.className = 'mMode'; mode.textContent = d.modeLabel;
     const model = document.createElement('span');
     model.className = 'mModel'; model.dir = 'ltr'; model.textContent = selectedModel(d.id);
+    model.title = selectedModel(d.id);
     const desc = document.createElement('div');
     desc.className = 'mDesc'; desc.textContent = d.desc;
     const key = document.createElement('div');
     key.className = 'mKey';
-    key.textContent = hasKeys[d.id] ? 'المفتاح محفوظ ✅' : 'لسه من غير مفتاح — اختاره وهيفتحلك مكانه في الإعدادات';
-    body.append(name, model, desc);
-    if (d.warn) {
-      const w = document.createElement('div');
-      w.className = 'mWarn'; w.textContent = d.warn;
-      body.appendChild(w);
-    }
-    body.appendChild(key);
+    key.textContent = providerStateText(d.id)
+      + (hasKeys[d.id] ? '' : ' — اختاره وهيفتحلك مكانه في الإعدادات');
+    body.append(name, mode, model, desc, key);
     b.append(check, body);
     b.onclick = () => selectProvider(d.id);
     els.modelMenu.appendChild(b);
@@ -121,8 +142,12 @@ els.modelBtn.onclick = (e) => {
 };
 document.addEventListener('click', (e) => {
   if (!els.modelMenu.hidden && !els.modelMenu.contains(e.target)) closePicker();
+  if (!els.attachMenu.hidden && !els.attachMenu.contains(e.target)
+      && e.target !== els.attachBtn) closeAttachMenu();
 });
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closePicker(); });
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { closePicker(); closeAttachMenu(); }
+});
 
 /* تبديل يدوي بس — بيتحفظ على طول */
 async function selectProvider(id) {
@@ -138,6 +163,7 @@ async function selectProvider(id) {
     setStatus('حط مفتاح ' + def.name + ' مرة واحدة وبعدين احفظ');
     return;
   }
+  updateAttachState();
   setStatus(id === 'gemini'
     ? 'Gemini Live — دوس ابدأ الكلام أو اكتب تحت'
     : def.name + ' — اكتب تحت والرد هيظهر ويتقال بصوت الجهاز');
@@ -183,13 +209,8 @@ function buildProviderSettings() {
     details.appendChild(summary);
 
     const desc = document.createElement('p');
-    desc.className = 'hint'; desc.textContent = d.desc;
+    desc.className = 'hint'; desc.textContent = d.modeLabel + ' — ' + d.desc;
     details.appendChild(desc);
-    if (d.warn) {
-      const w = document.createElement('p');
-      w.className = 'warn'; w.textContent = d.warn;
-      details.appendChild(w);
-    }
     const mk = (labelText, input) => {
       const label = document.createElement('label');
       label.textContent = labelText;
@@ -214,11 +235,12 @@ function buildProviderSettings() {
     details.appendChild(status);
 
     let baseUrl = null;
-    if (d.id === 'openai') {
+    if (d.id !== 'gemini') {
       baseUrl = document.createElement('input');
       baseUrl.type = 'text'; baseUrl.dir = 'ltr'; baseUrl.autocomplete = 'off';
-      baseUrl.value = cfg.openaiBaseUrl;
-      mk('رابط الخدمة (OpenAI أو خدمة متوافقة، https بس)', baseUrl);
+      baseUrl.placeholder = d.baseUrl;
+      baseUrl.value = (cfg.baseUrls && cfg.baseUrls[d.id]) || '';
+      mk('رابط خدمة مخصص (اختياري — فاضي يعني الرسمي، https عام بس)', baseUrl);
     }
 
     const row2 = document.createElement('div'); row2.className = 'row';
@@ -240,18 +262,14 @@ function buildProviderSettings() {
     manual.type = 'text'; manual.dir = 'ltr'; manual.autocomplete = 'off';
     manual.placeholder = 'اكتب اسم الموديل زي ما الخدمة بتسميه';
     mk('أو اكتب اسم موديل بنفسك (اختياري، بيتلغي لو فاضي)', manual);
-    if (d.id === 'gemini') {
-      const hint = document.createElement('p');
-      hint.className = 'hint';
-      hint.textContent = 'اختبر الاتصال عشان القائمة تتعبى بموديلات Live المتاحة لمفتاحك فعلاً. الموديل اليدوي بيتجرب الأول، ولو مش متاح البرنامج بيكمل على اللي بعده.';
-      details.appendChild(hint);
-    }
-    if (d.id === 'openrouter') {
-      const hint = document.createElement('p');
-      hint.className = 'hint';
-      hint.textContent = 'بعد اختبار الاتصال القائمة هتتعبى بالموديلات المجانية (:free) المتاحة دلوقتي.';
-      details.appendChild(hint);
-    }
+    const hint = document.createElement('p');
+    hint.className = 'hint';
+    hint.textContent = d.id === 'gemini'
+      ? 'اختبر الاتصال عشان القائمة تتعبى بموديلات Live المتاحة لمفتاحك فعلاً. الكتابة والصور والفيديو والـPDF بيروحوا لموديل كتابة بنفس المفتاح.'
+      : d.id === 'openrouter'
+        ? 'بعد اختبار الاتصال القائمة هتتعبى بالموديلات المجانية (:free) المتاحة دلوقتي. ' + P.visionHintAr(d.id, selectedModel(d.id))
+        : P.visionHintAr(d.id, selectedModel(d.id));
+    details.appendChild(hint);
     refs[d.id] = { details, sumKey, key, status, result, model, manual, baseUrl };
     els.providerSettings.appendChild(details);
   }
@@ -262,25 +280,29 @@ async function loadSettings() {
   buildProviderSettings();
   P.VOICES.forEach((v) => els.voice.add(new Option(v, v)));
   const s = await window.noni.getSettings();
-  const { hasKey, hasKeys: savedKeys, secureStorage, ...saved } = s;
-  cfg = { ...cfg, ...saved, models: { ...cfg.models }, dynamicModels: saved.dynamicModels || {} };
+  const { hasKey, hasKeys: savedKeys, secureStorage, version, ...saved } = s;
+  if (version) els.version.textContent = 'Noni Live ' + version;
+  else if (window.noni.getVersion) {
+    window.noni.getVersion().then((v) => { if (v) els.version.textContent = 'Noni Live ' + v; }).catch(() => {});
+  }
+  cfg = { ...cfg, ...saved, models: { ...cfg.models },
+          dynamicModels: saved.dynamicModels || {},
+          providerStatus: saved.providerStatus || {}, baseUrls: saved.baseUrls || {} };
   for (const d of P.PROVIDERS) {
     cfg.models[d.id] = { ...cfg.models[d.id], ...((saved.models || {})[d.id] || {}) };
   }
-  /* ترحيل الحقول القديمة لو مفيش models محفوظة */
-  if (!saved.models) {
-    if (saved.model || saved.manualModel) cfg.models.gemini = { model: saved.model || cfg.models.gemini.model, manual: saved.manualModel || '' };
-    if (saved.claudeModel || saved.claudeManualModel) cfg.models.claude = { model: saved.claudeModel || cfg.models.claude.model, manual: saved.claudeManualModel || '' };
-    if (saved.openaiModel || saved.openaiManualModel) cfg.models.openai = { model: saved.openaiModel || '', manual: saved.openaiManualModel || '' };
+  if (!saved.models && (saved.model || saved.manualModel)) {
+    cfg.models.gemini = { model: saved.model || cfg.models.gemini.model, manual: saved.manualModel || '' };
   }
-  if (!P.providerById(cfg.provider)) cfg.provider = 'gemini';
+  /* مزود محفوظ اتشال من القائمة النهائية يرجع Gemini */
+  cfg.provider = P.resolveProviderId(cfg.provider);
   cfg.autoSwitch = !!saved.autoSwitch; /* مقفول افتراضياً */
   hasKeys = { ...hasKeys, ...(savedKeys || { gemini: !!hasKey }) };
   for (const d of P.PROVIDERS) {
     fillProviderModels(d.id);
     refs[d.id].manual.value = cfg.models[d.id].manual || '';
+    if (refs[d.id].baseUrl) refs[d.id].baseUrl.value = cfg.baseUrls[d.id] || '';
   }
-  if (refs.openai.baseUrl) refs.openai.baseUrl.value = cfg.openaiBaseUrl || 'https://api.openai.com/v1';
   els.autoSwitch.checked = cfg.autoSwitch;
   els.autoSwitchSettings.checked = cfg.autoSwitch;
   els.voice.value = cfg.voice; els.language.value = cfg.language;
@@ -311,29 +333,46 @@ function collectSettings() {
       ? { model: r.model.value, manual: r.manual.value.trim() }
       : { ...cfg.models[d.id] };
   }
+  const baseUrls = {};
+  for (const d of P.PROVIDERS) {
+    const r = refs[d.id];
+    baseUrls[d.id] = r && r.baseUrl ? r.baseUrl.value.trim() : ((cfg.baseUrls || {})[d.id] || '');
+  }
   return {
     provider: cfg.provider, autoSwitch: !!cfg.autoSwitch,
-    models, dynamicModels: cfg.dynamicModels,
-    /* حقول قديمة للتوافق لو رجع لإصدار أقدم */
+    models, dynamicModels: cfg.dynamicModels, providerStatus: cfg.providerStatus, baseUrls,
     model: models.gemini.model, manualModel: models.gemini.manual,
-    claudeModel: models.claude.model, claudeManualModel: models.claude.manual,
-    openaiModel: models.openai.model, openaiManualModel: models.openai.manual,
-    openaiBaseUrl: (refs.openai && refs.openai.baseUrl && refs.openai.baseUrl.value.trim())
-      || cfg.openaiBaseUrl || 'https://api.openai.com/v1',
     voice: els.voice.value, ttsVoice: els.ttsVoice.value,
     language: els.language.value, micId: els.mic.value
   };
 }
 async function saveFromForm() {
-  cfg = { ...cfg, ...collectSettings() };
+  const collected = collectSettings();
+  for (const d of P.PROVIDERS) {
+    const v = collected.baseUrls[d.id];
+    if (v) {
+      try { collected.baseUrls[d.id] = P.cleanBaseUrl(v); }
+      catch (err) {
+        bubble('sys', 'رابط خدمة ' + d.name + ': ' + err.message);
+        return { ok: false, error: err.message };
+      }
+    }
+  }
+  cfg = { ...cfg, ...collected };
   const apiKeys = {};
   for (const d of P.PROVIDERS) {
     const v = refs[d.id] && refs[d.id].key.value.trim();
-    if (v) apiKeys[d.id] = v;
+    if (v) {
+      apiKeys[d.id] = v;
+      delete cfg.providerStatus[d.id]; /* مفتاح جديد = لم يُختبر بعد */
+    }
   }
   const res = await window.noni.saveSettings({ ...cfg, apiKeys });
   for (const d of P.PROVIDERS) if (refs[d.id]) refs[d.id].key.value = '';
   if (res.hasKeys) hasKeys = { ...hasKeys, ...res.hasKeys };
+  if (!res.ok && res.error && res.error !== 'secure-storage-unavailable') {
+    bubble('sys', res.error);
+  }
   refreshKeyStatuses();
   return res;
 }
@@ -360,15 +399,28 @@ async function connect() {
   modelTryIndex = 0;
   return connectWithModel(key);
 }
+function closeWsIntentionally() {
+  wsIntentionalClose = true;
+  if (ws) { try { ws.close(); } catch {} }
+  ws = null; wsReady = false;
+}
 function connectWithModel(key) {
   return new Promise((resolve) => {
     const model = candidates[modelTryIndex];
     setStatus('بوصل بـ ' + model + '…');
-    ws = new WebSocket('wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(key));
-    ws.binaryType = 'arraybuffer';
+    wsIntentionalClose = false;
+    const socket = new WebSocket('wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=' + encodeURIComponent(key));
+    ws = socket;
+    socket.binaryType = 'arraybuffer';
     let settled = false;
+    const timer = setTimeout(() => {
+      bubble('sys', 'الاتصال بـ' + model + ' خد وقت طويل (20 ثانية)');
+      try { socket.close(); } catch {}
+      fail();
+    }, 20000);
     const fail = () => {
-      if (settled) return; settled = true; wsReady = false;
+      if (settled || wsIntentionalClose) { clearTimeout(timer); if (!settled) { settled = true; resolve(false); } return; }
+      settled = true; wsReady = false; clearTimeout(timer);
       if (modelTryIndex + 1 < candidates.length) {
         modelTryIndex++;
         bubble('sys', 'الموديل ' + model + ' مش متاح، بجرب ' + candidates[modelTryIndex]);
@@ -379,17 +431,20 @@ function connectWithModel(key) {
         resolve(false);
       }
     };
-    ws.onopen = () => ws.send(JSON.stringify(P.buildSetup({ model, voice: cfg.voice, language: cfg.language })));
-    ws.onerror = fail;
-    ws.onclose = () => { if (!wsReady) fail(); else { wsReady = false; stopTalking(false); setStatus('الاتصال قفل'); } };
-    ws.onmessage = async (ev) => {
+    socket.onopen = () => socket.send(JSON.stringify(P.buildSetup({ model, voice: cfg.voice, language: cfg.language })));
+    socket.onerror = fail;
+    socket.onclose = () => {
+      if (wsIntentionalClose) return; /* قفل مقصود: لا فشل ولا تبديل تلقائي */
+      if (!wsReady) fail();
+      else { wsReady = false; stopTalking(false); setStatus('الاتصال قفل'); }
+    };
+    socket.onmessage = async (ev) => {
       let msg;
       try { msg = JSON.parse(typeof ev.data === 'string' ? ev.data : new TextDecoder().decode(ev.data)); }
       catch { return; }
       if (msg.setupComplete) {
-        wsReady = true; settled = true;
+        wsReady = true; settled = true; clearTimeout(timer);
         setStatus(talking ? 'بيسمعك دلوقتي، اتكلم' : 'متصلة — اكتب أو دوس ابدأ الكلام');
-        if (pendingText) { sendTextNow(pendingText); pendingText = null; }
         resolve(true);
         return;
       }
@@ -407,13 +462,7 @@ function connectWithModel(key) {
     };
   });
 }
-function sendTextNow(text) {
-  bubble('me', text);
-  curNoniBubble = null;
-  ws.send(JSON.stringify(P.buildTextTurn(text)));
-}
-
-/* ---------- دردشة Claude / OpenAI المكتوبة + نطق الجهاز ---------- */
+/* ---------- الدردشة المكتوبة + نطق الجهاز ---------- */
 function listTtsVoices() {
   if (!('speechSynthesis' in window)) return;
   const voices = speechSynthesis.getVoices();
@@ -437,56 +486,309 @@ function speakDevice(text) {
   u.onend = u.onerror = () => document.body.classList.remove('speaking');
   speechSynthesis.speak(u);
 }
-async function sendTypedToProvider(text) {
-  bubble('me', text);
-  if (!selectedModel(cfg.provider)) {
+/* ---------- المرفقات: صور / فيديو / ملفات (من غير كاميرا) ---------- */
+function closeAttachMenu() {
+  els.attachMenu.hidden = true;
+  els.attachBtn.setAttribute('aria-expanded', 'false');
+}
+els.attachBtn.onclick = (e) => {
+  e.stopPropagation();
+  const open = els.attachMenu.hidden;
+  els.attachMenu.hidden = !open;
+  els.attachBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+};
+els.attachMenu.querySelectorAll('[data-attach]').forEach((b) => {
+  b.onclick = () => {
+    closeAttachMenu();
+    ({ images: els.imageInput, videos: els.videoInput, files: els.fileInput })[b.dataset.attach].click();
+  };
+});
+function updateAttachState() {
+  const def = P.providerById(cfg.provider) || P.PROVIDERS[0];
+  const model = selectedModel(def.id);
+  const hint = def.id === 'gemini'
+    ? '📎 صور وفيديو (لحد 15MB) وPDF وملفات نصية — والموديل ده بيشوفها'
+    : '📎 ملفات نصية لأي موديل. ' + P.visionHintAr(def.id, model)
+      + '. الفيديو والـPDF على Gemini بس.';
+  els.attachHint.textContent = hint;
+  els.attachBtn.title = hint;
+  renderAttachPreview();
+}
+function clearAttachment() {
+  pendingAttachment = null;
+  if (pendingPreviewUrl) { URL.revokeObjectURL(pendingPreviewUrl); pendingPreviewUrl = ''; }
+  renderAttachPreview();
+}
+function renderAttachPreview() {
+  const att = pendingAttachment;
+  els.attachPreview.innerHTML = '';
+  els.attachPreview.hidden = !att;
+  if (!att) return;
+  if (att.kind === 'image' && pendingPreviewUrl) {
+    const img = document.createElement('img');
+    img.src = pendingPreviewUrl; img.alt = att.name; img.className = 'attachThumb';
+    els.attachPreview.appendChild(img);
+  } else if (att.kind === 'video' && pendingPreviewUrl) {
+    const v = document.createElement('video');
+    v.src = pendingPreviewUrl; v.className = 'attachThumb'; v.muted = true; v.playsInline = true;
+    els.attachPreview.appendChild(v);
+  }
+  const label = document.createElement('span');
+  label.className = 'attachName';
+  label.textContent = ({ image: '🖼 ', video: '🎬 ', pdf: '📄 ', text: '📄 ', audio: '🎧 ' })[att.kind]
+    + att.name;
+  label.title = att.name;
+  els.attachPreview.appendChild(label);
+  const check = P.validateAttachment(cfg.provider, selectedModel(cfg.provider), att);
+  if (!check.ok) {
+    const warn = document.createElement('span');
+    warn.className = 'attachWarn';
+    warn.textContent = '⚠ ' + check.reason;
+    els.attachPreview.appendChild(warn);
+  }
+  const rm = document.createElement('button');
+  rm.type = 'button'; rm.className = 'attachRemove'; rm.textContent = '✕';
+  rm.title = 'شيل المرفق';
+  rm.onclick = clearAttachment;
+  els.attachPreview.appendChild(rm);
+}
+async function fileToBase64(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  return P.bytesToBase64(bytes);
+}
+function mimeOf(file) {
+  if (file.type) return file.type;
+  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  return { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp',
+    gif: 'image/gif', mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime',
+    pdf: 'application/pdf', mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg',
+    m4a: 'audio/mp4', flac: 'audio/flac' }[ext] || '';
+}
+async function handlePickedFile(file, source) {
+  if (!file) return;
+  const mime = mimeOf(file);
+  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  let att = null;
+  if (source === 'images' || mime.startsWith('image/')) {
+    att = { kind: 'image', name: file.name, mimeType: mime, size: file.size };
+  } else if (source === 'videos' || mime.startsWith('video/')) {
+    att = { kind: 'video', name: file.name, mimeType: mime, size: file.size };
+  } else if (mime === 'application/pdf' || ext === 'pdf') {
+    att = { kind: 'pdf', name: file.name, mimeType: 'application/pdf', size: file.size };
+  } else if (mime.startsWith('audio/') || ['mp3', 'wav', 'ogg', 'm4a', 'flac', 'aac'].includes(ext)) {
+    /* ملف صوتي: يتفرّغ بمفتاح Gemini ويتبعت كنص لأي مزود */
+    if (!hasKeys.gemini) {
+      bubble('sys', 'تفريغ الملفات الصوتية محتاج مفتاح Gemini — حطه في الإعدادات مرة واحدة، وبعدين ابعت الصوت لأي موديل.');
+      openSettingsFor('gemini');
+      return;
+    }
+    if (file.size > P.ATTACH_LIMITS.audio) {
+      bubble('sys', 'الملف الصوتي كبير — الحد الأقصى 15MB');
+      return;
+    }
+    setStatus('بفرّغ الملف الصوتي…');
+    const r = await window.noni.transcribe({
+      mimeType: mime === 'audio/x-m4a' ? 'audio/mp4' : mime,
+      dataBase64: await fileToBase64(file), language: cfg.language
+    });
+    if (!r.ok) {
+      bubble('sys', r.display || r.error);
+      setStatus('تفريغ الصوت فشل');
+      return;
+    }
+    att = { kind: 'audio', name: file.name, mimeType: mime, size: file.size, text: r.text };
+    setStatus('اتفرّغ الصوت — دوس ابعت عشان يروح كنص للموديل المختار');
+  } else if (['txt', 'md', 'csv', 'json'].includes(ext) || mime.startsWith('text/')) {
+    if (file.size > P.ATTACH_LIMITS.text) {
+      bubble('sys', 'الملف النصي كبير — الحد الأقصى 200KB');
+      return;
+    }
+    att = { kind: 'text', name: file.name, mimeType: mime || 'text/plain',
+            size: file.size, text: await file.text() };
+  } else {
+    bubble('sys', 'نوع الملف ده مش مدعوم — صور، فيديو، PDF، نص (.txt/.md/.csv/.json)، أو صوت.');
+    return;
+  }
+  const check = P.validateAttachment(cfg.provider, selectedModel(cfg.provider), att);
+  if (!check.ok) {
+    /* ما نرميش المرفق في صمت: نقول السبب والمرفق ما يتلزقش */
+    bubble('sys', check.reason);
+    setStatus(check.reason);
+    return;
+  }
+  if (att.kind === 'image' || att.kind === 'video' || att.kind === 'pdf') {
+    att.dataBase64 = await fileToBase64(file);
+  }
+  if (pendingPreviewUrl) URL.revokeObjectURL(pendingPreviewUrl);
+  pendingPreviewUrl = (att.kind === 'image' || att.kind === 'video')
+    ? URL.createObjectURL(file) : '';
+  pendingAttachment = att;
+  renderAttachPreview();
+  els.input.focus();
+}
+els.imageInput.onchange = () => { handlePickedFile(els.imageInput.files[0], 'images'); els.imageInput.value = ''; };
+els.videoInput.onchange = () => { handlePickedFile(els.videoInput.files[0], 'videos'); els.videoInput.value = ''; };
+els.fileInput.onchange = () => { handlePickedFile(els.fileInput.files[0], 'files'); els.fileInput.value = ''; };
+
+/* ---------- إملاء الميك 🎤: يكتب في الخانة ومش بيبعت لوحده ---------- */
+async function toggleDictation() {
+  if (dictating) { if (dictateStop) dictateStop(); return; }
+  if (!hasKeys.gemini) {
+    bubble('sys', 'الإملاء بالصوت محتاج مفتاح Gemini — حطه في الإعدادات مرة واحدة.');
+    openSettingsFor('gemini');
+    return;
+  }
+  let stream = null, ctx = null, node = null, gain = null;
+  const chunks = [];
+  try {
+    stream = await getMicStream(cfg.micId);
+    ctx = new AudioContext();
+    await ctx.resume();
+    const src = ctx.createMediaStreamSource(stream);
+    node = ctx.createScriptProcessor(4096, 1, 1);
+    gain = ctx.createGain(); gain.gain.value = 0;
+    node.onaudioprocess = (e) => {
+      const samples = e.inputBuffer.getChannelData(0).slice(0);
+      chunks.push(samples);
+      els.level.style.width = Math.round(P.levelOf(samples) * 100) + '%';
+    };
+    src.connect(node); node.connect(gain); gain.connect(ctx.destination);
+  } catch (err) {
+    bubble('sys', P.micErrorAr(err));
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    if (ctx) ctx.close().catch(() => {});
+    return;
+  }
+  dictating = true;
+  els.dictateBtn.textContent = '⏹';
+  els.dictateBtn.classList.add('on');
+  setStatus('بسمعك للإملاء… دوس ⏹ لما تخلص (أقصى دقيقة)');
+  const sampleRate = ctx.sampleRate;
+  const timer = setTimeout(() => { if (dictateStop) dictateStop(); }, 60000);
+  dictateStop = async () => {
+    clearTimeout(timer);
+    dictating = false; dictateStop = null;
+    els.dictateBtn.textContent = '🎤';
+    els.dictateBtn.classList.remove('on');
+    els.level.style.width = '0';
+    try { node.disconnect(); gain.disconnect(); } catch {}
+    stream.getTracks().forEach((t) => t.stop());
+    ctx.close().catch(() => {});
+    const total = chunks.reduce((a, b) => a + b.length, 0);
+    if (!total) { setStatus('ما سمعتش حاجة'); return; }
+    const merged = new Float32Array(total);
+    let off = 0; for (const c of chunks) { merged.set(c, off); off += c.length; }
+    const wav = P.encodeWavPcm16(P.downsample(merged, sampleRate, 16000), 16000);
+    setStatus('بكتب اللي قلته…');
+    const r = await window.noni.transcribe({
+      mimeType: 'audio/wav', dataBase64: P.bytesToBase64(wav), language: cfg.language
+    });
+    if (!r.ok) {
+      bubble('sys', r.display || r.error);
+      setStatus('الإملاء فشل');
+      return;
+    }
+    els.input.value = (els.input.value.trim() ? els.input.value.trim() + ' ' : '') + r.text;
+    els.input.focus();
+    setStatus('اتكتب في الخانة — راجعه ودوس ابعت');
+  };
+}
+els.dictateBtn.onclick = toggleDictation;
+
+/* ---------- قفل الطلب أثناء الانتظار + إلغاء ---------- */
+function setRequestPending(on, requestId) {
+  requestPending = on;
+  currentRequestId = on ? requestId : null;
+  els.sendBtn.disabled = on;
+  els.attachBtn.disabled = on;
+  els.cancelBtn.hidden = !on;
+}
+els.cancelBtn.onclick = async () => {
+  if (currentRequestId && window.noni.cancelChat) await window.noni.cancelChat(currentRequestId);
+  setStatus('بلغي الطلب…');
+};
+
+async function sendTypedToProvider(text, attachment) {
+  if (requestPending) return;
+  const shownText = text || P.defaultPromptFor(attachment, cfg.language);
+  bubble('me', P.historyContentFor(shownText, attachment));
+  if (!selectedModel(cfg.provider) && cfg.provider !== 'gemini') {
     bubble('sys', 'اختار موديل أو اكتب اسمه في الإعدادات الأول، واختبر الاتصال عشان القائمة تتعبى.');
     openSettingsFor(cfg.provider);
     return;
   }
-  history.push({ role: 'user', content: text });
+  const check = P.validateAttachment(cfg.provider, selectedModel(cfg.provider), attachment);
+  if (!check.ok) {
+    bubble('sys', check.reason);
+    setStatus(check.reason);
+    return;
+  }
+  /* التاريخ وصف بس — لا base64 ولا نص ملف كامل */
+  history.push({ role: 'user', content: P.historyContentFor(shownText, attachment) });
   history = history.slice(-12);
   setStatus('بفكر…');
-  /* يدوي افتراضياً: المختار بس. التبديل التلقائي (لو شغّله) بيكمل على
-     باقي المزودين اللي عندهم مفتاح وموديل، مع فقاعة تنبيه لكل تبديلة. */
-  const order = cfg.autoSwitch
-    ? P.autoSwitchOrder(cfg.provider, hasKeys, selectedModel)
-    : [cfg.provider];
-  if (!order.length) order.push(cfg.provider);
-  if (order[0] !== cfg.provider) {
-    bubble('sys', 'الموديل المختار من غير مفتاح أو موديل — التبديل التلقائي هيبدأ بـ'
-      + P.providerById(order[0]).name + '.');
-  }
-  let lastError = '';
-  for (let i = 0; i < order.length; i++) {
-    const id = order[i];
-    const def = P.providerById(id);
-    if (i > 0) bubble('sys', 'التبديل التلقائي: بجرب ' + def.name + ' (' + selectedModel(id) + ')…');
-    const r = await window.noni.sendChat({
-      provider: id, model: selectedModel(id), baseUrl: cfg.openaiBaseUrl,
-      language: cfg.language, messages: history
-    });
-    if (r.ok) {
-      if (id !== cfg.provider) {
-        cfg.provider = id;
-        renderPicker();
-        await window.noni.saveSettings({ provider: id, autoSwitch: !!cfg.autoSwitch });
-        bubble('sys', 'كمّلت على ' + def.name + ' — بقى هو المختار دلوقتي.');
-      }
-      history.push({ role: 'assistant', content: r.text });
-      bubble('noni', r.text);
-      setStatus('جاهزة — اكتب تاني');
-      speakDevice(r.text);
-      return;
+  const requestId = 'r' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+  setRequestPending(true, requestId);
+  try {
+    const order = cfg.autoSwitch
+      ? P.autoSwitchOrder(cfg.provider, hasKeys, selectedModel)
+      : [cfg.provider];
+    if (!order.length) order.push(cfg.provider);
+    if (order[0] !== cfg.provider) {
+      bubble('sys', 'الموديل المختار من غير مفتاح أو موديل — التبديل التلقائي هيبدأ بـ'
+        + P.providerById(order[0]).name + '.');
     }
-    lastError = r.error === 'no-key'
-      ? 'مفيش مفتاح محفوظ لـ' + def.name + ' — حطه في الإعدادات'
-      : 'فشل رد ' + def.name + ': ' + r.error;
-    if (i + 1 < order.length) bubble('sys', lastError);
+    let lastError = '';
+    for (let i = 0; i < order.length; i++) {
+      const id = order[i];
+      const def = P.providerById(id);
+      const attCheck = P.validateAttachment(id, selectedModel(id), attachment);
+      if (!attCheck.ok) {
+        /* ما نرميش المرفق في صمت عند التبديل */
+        bubble('sys', 'تخطيت ' + def.name + ': ' + attCheck.reason);
+        lastError = attCheck.reason;
+        continue;
+      }
+      if (i > 0) bubble('sys', 'التبديل التلقائي: بجرب ' + def.name + ' (' + selectedModel(id) + ')…');
+      const r = await window.noni.sendChat({
+        provider: id, model: selectedModel(id), baseUrl: (cfg.baseUrls || {})[id] || '',
+        language: cfg.language, messages: history, attachment, requestId
+      });
+      if (r.ok) {
+        setProviderStatus(id, { state: 'ok', at: Date.now() });
+        if (id !== cfg.provider) {
+          cfg.provider = id;
+          renderPicker(); updateAttachState();
+          await window.noni.saveSettings({ provider: id, autoSwitch: !!cfg.autoSwitch });
+          bubble('sys', 'كمّلت على ' + def.name + ' — بقى هو المختار دلوقتي.');
+        }
+        history.push({ role: 'assistant', content: r.text });
+        bubble('noni', r.text);
+        setStatus('جاهزة — اكتب تاني');
+        speakDevice(r.text);
+        clearAttachment();
+        return;
+      }
+      if (r.cancelled) {
+        history.pop();
+        setStatus('اتلغى الطلب');
+        bubble('sys', 'اتلغى الطلب.');
+        return;
+      }
+      lastError = r.error === 'no-key'
+        ? 'مفيش مفتاح محفوظ لـ' + def.name + ' — حطه في الإعدادات'
+        : r.error === 'no-model'
+          ? 'مفيش موديل مختار لـ' + def.name + ' — اختاره من الإعدادات'
+          : 'فشل رد ' + def.name + ': ' + r.error;
+      setProviderStatus(id, { state: 'error', reason: lastError, at: Date.now() });
+      if (i + 1 < order.length) bubble('sys', lastError);
+    }
+    history.pop();
+    setStatus('الرد فشل');
+    bubble('sys', lastError + (cfg.autoSwitch ? ' — وجربت كل المزودين اللي عندهم مفتاح.' : ''));
+  } finally {
+    setRequestPending(false, null);
   }
-  history.pop();
-  setStatus('الرد فشل');
-  bubble('sys', lastError + (cfg.autoSwitch ? ' — وجربت كل المزودين اللي عندهم مفتاح.' : ''));
 }
 
 /* ---------- الصوت: التقاط 16kHz وتشغيل 24kHz ---------- */
@@ -525,7 +827,7 @@ async function startMic() {
       captureNode = audioCtx.createScriptProcessor(4096, 1, 1);
       captureGain = audioCtx.createGain();
       captureGain.gain.value = 0;
-      captureNode.onaudioprocess = (e) => process(e.inputBuffer.getChannelData(0));
+      captureNode.onaudioprocess = (e) => process(e.inputBuffer.getChannelData(0).slice(0));
       src.connect(captureNode);
       captureNode.connect(captureGain);
       captureGain.connect(audioCtx.destination);
@@ -608,7 +910,7 @@ els.talk.onclick = () => (talking ? stopTalking() : startTalking());
 function cleanupAll() {
   talking = false;
   stopMic(); stopPlayback();
-  if (ws) { try { ws.close(); } catch {} ws = null; wsReady = false; }
+  closeWsIntentionally();
   if (playCtx) { playCtx.close().catch(() => {}); playCtx = null; }
   if ('speechSynthesis' in window) speechSynthesis.cancel();
 }
@@ -624,21 +926,11 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && talking)
 
 $('inputRow').onsubmit = async (e) => {
   e.preventDefault();
+  if (requestPending) return; /* Enter مقفول أثناء الانتظار */
   const text = els.input.value.trim();
-  if (!text) return;
+  if (!text && !pendingAttachment) return;
   els.input.value = '';
-  if (cfg.provider !== 'gemini') { sendTypedToProvider(text); return; }
-  if (ws && wsReady) { sendTextNow(text); return; }
-  pendingText = text;
-  if (!(await connect())) {
-    pendingText = null;
-    if (cfg.autoSwitch && P.autoSwitchOrder('gemini', hasKeys, selectedModel).length) {
-      bubble('sys', 'Gemini Live ما وصلش — التبديل التلقائي هيجرب مزود مكتوب.');
-      cfg.provider = P.autoSwitchOrder('gemini', hasKeys, selectedModel)[0];
-      renderPicker();
-      sendTypedToProvider(text);
-    }
-  }
+  sendTypedToProvider(text, pendingAttachment);
 };
 
 /* ---------- معاينة الصوت قبل الحفظ ---------- */
@@ -693,8 +985,13 @@ $('ttsPreviewBtn').onclick = () => {
 };
 $('saveBtn').onclick = async () => {
   const res = await saveFromForm();
-  if (!res.ok) { bubble('sys', 'التخزين الآمن غير متاح على الجهاز ده، المفتاح ما اتحفظش'); return; }
-  if (ws) { ws.close(); ws = null; wsReady = false; }
+  if (!res.ok) {
+    bubble('sys', res.error === 'secure-storage-unavailable'
+      ? 'التخزين الآمن غير متاح على الجهاز ده، المفتاح ما اتحفظش' : (res.error || 'الحفظ فشل'));
+    return;
+  }
+  updateAttachState();
+  closeWsIntentionally();
   els.settings.hidden = true;
   renderPicker();
   setStatus(cfg.provider === 'gemini'
@@ -704,6 +1001,7 @@ $('saveBtn').onclick = async () => {
 async function clearProviderKey(id) {
   const r = await window.noni.clearKey(id);
   if (r.hasKeys) hasKeys = { ...hasKeys, ...r.hasKeys };
+  delete cfg.providerStatus[id];
   refreshKeyStatuses();
 }
 
@@ -711,26 +1009,28 @@ async function testProvider(id) {
   const def = P.providerById(id);
   const r0 = refs[id];
   r0.result.textContent = 'بختبر…';
-  await saveFromForm();
-  const r = await window.noni.testProvider({ provider: id, baseUrl: cfg.openaiBaseUrl });
+  const saved = await saveFromForm();
+  if (!saved.ok) { r0.result.textContent = '❌ ' + (saved.error || 'الحفظ فشل'); return; }
+  const r = await window.noni.testProvider({
+    provider: id, baseUrl: (cfg.baseUrls || {})[id] || ''
+  });
   if (!r.ok) {
-    r0.result.textContent = 'فشل اختبار ' + def.name + ': '
-      + (r.error === 'no-key' ? 'مفيش مفتاح محفوظ — الصق المفتاح الأول' : r.error)
-      + (def.warn ? ' — ' + def.warn : '');
+    const reason = r.error === 'no-key'
+      ? 'مفيش مفتاح محفوظ — الصق المفتاح الأول' : r.error;
+    if (r.error !== 'no-key') setProviderStatus(id, { state: 'error', reason, at: Date.now() });
+    r0.result.textContent = '❌ فشل اختبار ' + def.name + ': ' + reason;
     return;
   }
+  setProviderStatus(id, { state: 'ok', at: Date.now() });
   const models = id === 'gemini' ? (r.liveModels || []) : (r.models || []);
   if (models.length) {
     cfg.dynamicModels = { ...cfg.dynamicModels, [id]: models.slice(0, 300) };
-    if (!cfg.models[id].model || !models.includes(cfg.models[id].model)) {
-      /* ما نغيّرش اختيار المستخدم لو الموديل لسه متاح */
-      if (!providerModelOptions(id).includes(cfg.models[id].model)) cfg.models[id].model = models[0];
-    }
+    if (!providerModelOptions(id).includes(cfg.models[id].model)) cfg.models[id].model = models[0];
     fillProviderModels(id);
     refs[id].model.value = cfg.models[id].model;
     await saveFromForm();
   }
-  r0.result.textContent = 'الاتصال بـ' + def.name + ' شغال ✅ '
+  r0.result.textContent = '✅ شغال — الاتصال بـ' + def.name + ' تمام. '
     + (models.length
       ? 'الموديلات المتاحة لمفتاحك اتحطت في القائمة (' + models.length + '): '
         + models.slice(0, 20).join('، ') + (models.length > 20 ? '…' : '')
