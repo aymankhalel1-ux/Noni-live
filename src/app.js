@@ -507,7 +507,7 @@ function closeWsIntentionally() {
   if (ws) { try { ws.close(); } catch {} }
   ws = null; wsReady = false;
 }
-function connectWithModel(key) {
+function connectWithModel(key, plainRetry) {
   return new Promise((resolve) => {
     const model = candidates[modelTryIndex];
     setStatus('بوصل بـ ' + model + '…');
@@ -517,14 +517,17 @@ function connectWithModel(key) {
     socket.binaryType = 'arraybuffer';
     let settled = false;
     const timer = setTimeout(() => {
-      bubble('sys', 'الاتصال بـ' + model + ' خد وقت طويل (7 ثواني) — بجرب اللي بعده');
+      bubble('sys', 'الاتصال بـ' + model + ' خد وقت طويل — بجرب الإعداد البسيط');
       try { socket.close(); } catch {}
       fail();
-    }, 7000);
+    }, 20000);
     const fail = () => {
       if (settled || wsIntentionalClose) { clearTimeout(timer); if (!settled) { settled = true; resolve(false); } return; }
       settled = true; wsReady = false; clearTimeout(timer);
-      if (modelTryIndex + 1 < candidates.length) {
+      if (!plainRetry) { /* fallback: same model, exact plain setup, once */
+        bubble('sys', 'بجرب ' + model + ' بالإعداد البسيط…');
+        connectWithModel(key, true).then(resolve);
+      } else if (modelTryIndex + 1 < candidates.length) {
         modelTryIndex++;
         bubble('sys', 'الموديل ' + model + ' مش متاح، بجرب ' + candidates[modelTryIndex]);
         connectWithModel(key).then(resolve);

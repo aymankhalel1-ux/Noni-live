@@ -417,16 +417,12 @@
       setup: {
         model: 'models/' + model,
         generationConfig: {
-          responseModalities: ['AUDIO'], thinkingConfig: { thinkingBudget: 0 },
+          responseModalities: ['AUDIO'],
           speechConfig: {
             voiceConfig: { prebuiltVoiceConfig: { voiceName: voice || 'Aoede' } }
           }
         },
         systemInstruction: { parts: [{ text: systemInstruction(language) }] },
-        realtimeInputConfig: { automaticActivityDetection: {
-          disabled: false, startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
-          endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
-          prefixPaddingMs: 20, silenceDurationMs: 400 } },
         inputAudioTranscription: {},
         outputAudioTranscription: {}
       }

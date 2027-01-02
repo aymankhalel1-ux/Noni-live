@@ -3,7 +3,7 @@ plugins {
 }
 
 // CI may override the displayed version; local builds use the release below.
-def noniVersionName = System.getenv('NONI_VERSION_NAME') ?: '0.1.12'
+def noniVersionName = System.getenv('NONI_VERSION_NAME') ?: '0.1.13'
 
 android {
     namespace 'com.aymankhalil.nonilive'
@@ -13,7 +13,7 @@ android {
         applicationId "com.aymankhalil.nonilive"
         minSdk 26
         targetSdk 34
-        versionCode 22
+        versionCode 23
         versionName noniVersionName
     }
 

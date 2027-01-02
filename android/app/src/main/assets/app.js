@@ -998,7 +998,7 @@
     return p;
   }
 
-  function connectWithModel(key, opts, index, lastClose) {
+  function connectWithModel(key, opts, index, lastClose, plainRetry) {
     var models = chosenGeminiModels();
     if (index >= models.length) {
       var err = new Error('كل موديلات Live فشلت. ' +
@@ -1014,11 +1014,16 @@
       session = { ws: ws, modelIndex: index, preview: !!opts.preview, ready: false };
       var timer = setTimeout(function () {
         if (!settled) { try { ws.close(); } catch (e) {} }
-      }, 7000);
+      }, 20000);
       function fail(info) {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (!plainRetry) { /* fallback: same model, exact plain setup, once */
+          bubble('بجرب ' + models[index] + ' بالإعداد البسيط…', 'sys');
+          connectWithModel(key, opts, index, info, true).then(resolve, reject);
+          return;
+        }
         bubble('موديل ' + models[index] + ' فشل: ' +
           P.wsCloseAr(info && info.code, info && info.reason) + ' — بجرب اللي بعده…', 'sys');
         connectWithModel(key, opts, index + 1, info).then(resolve, reject);
@@ -1121,7 +1126,7 @@
     // Mic and connection in parallel — neither waits for the other.
     Promise.all([
       startCapture(function (base64) {
-        if (session && session.ready && session.ws.readyState === WebSocket.OPEN) {
+        if (session && session.ws.readyState === WebSocket.OPEN) {
           session.ws.send(JSON.stringify(P.audioChunkMessage(base64)));
         }
       }),
