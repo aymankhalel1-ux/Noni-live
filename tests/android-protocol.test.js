@@ -348,6 +348,29 @@ test('native: whitelist sync, executor, caps, file chooser, back, no System.exit
   assert.match(app, /nextPageToken/);
 });
 
+test('native TTS: Android TextToSpeech bridge, callbacks, lifecycle, guidance', () => {
+  assert.match(java, /android\.speech\.tts\.TextToSpeech/);
+  assert.match(java, /UtteranceProgressListener/);
+  assert.match(java, /public boolean ttsAvailable\(\)/);
+  assert.match(java, /public String ttsStatus\(String lang\)/);
+  assert.match(java, /public boolean ttsSpeak\(String text, String lang, String utteranceId, boolean flush\)/);
+  assert.match(java, /public void ttsStop\(\)/);
+  assert.match(java, /QUEUE_FLUSH/);
+  assert.match(java, /QUEUE_ADD/);
+  assert.match(java, /new Locale\("ar", "EG"\)/);
+  assert.match(java, /Locale\.US/);
+  assert.match(java, /LANG_MISSING_DATA/);
+  assert.match(java, /__ttsEvent/);
+  assert.match(java, /tts\.shutdown\(\)/);
+  assert.match(java, /TTS_SETTINGS/);
+  assert.match(app, /hasNativeTts/);
+  assert.match(app, /bridge\.ttsSpeak\(chunk, ttsLang/);
+  assert.match(app, /bridge\.ttsStop\(\)/);
+  assert.match(app, /window\.__ttsEvent/);
+  assert.match(app, /مفيش صوت عربي مثبّت/);
+  assert.doesNotMatch(app, /صوت الجهاز مش متاح في المتصفح الداخلي/);
+});
+
 test('version: env-overridable name, code present, sdk pinned, debug signing kept', () => {
   assert.match(gradle, /NONI_VERSION_NAME/);
   assert.match(gradle, /versionName noniVersionName/);

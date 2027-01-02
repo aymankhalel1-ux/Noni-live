@@ -9,6 +9,8 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
@@ -35,7 +37,10 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -76,6 +81,12 @@ public class MainActivity extends Activity {
     private PermissionRequest pendingPermissionRequest;
     private ValueCallback<Uri[]> filePathCallback;
     private boolean micDialogShowing = false;
+    // Native device voice: Android WebView has no speechSynthesis, so the
+    // 🔊 read-aloud button and auto-read go through Android TextToSpeech.
+    private TextToSpeech tts;
+    private boolean ttsReady = false;
+    private boolean ttsFailed = false;
+    private final List<String[]> ttsPending = new ArrayList<>();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -174,12 +185,97 @@ public class MainActivity extends Activity {
         });
 
         webView.addJavascriptInterface(new Bridge(), "AndroidBridge");
+        initTts();
 
         // Do not request the microphone at startup: ask with an Arabic
         // explanation on first use, then grant the waiting WebView request.
         webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");
     }
 
+
+    private void initTts() {
+        try {
+            tts = new TextToSpeech(this, status -> {
+                if (status == TextToSpeech.SUCCESS && tts != null) {
+                    ttsReady = true;
+                    tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                        @Override public void onStart(String id) { notifyTts("start", id, ""); }
+                        @Override public void onDone(String id) { notifyTts("done", id, ""); }
+                        @Override public void onError(String id) { notifyTts("error", id, "speak-error"); }
+                        @Override public void onError(String id, int code) {
+                            notifyTts("error", id, "speak-error-" + code);
+                        }
+                    });
+                    notifyTts("ready", "", "");
+                    List<String[]> queued;
+                    synchronized (ttsPending) {
+                        queued = new ArrayList<>(ttsPending);
+                        ttsPending.clear();
+                    }
+                    for (String[] q : queued) speakNative(q[0], q[1], q[2], "1".equals(q[3]));
+                } else {
+                    ttsFailed = true;
+                    synchronized (ttsPending) { ttsPending.clear(); }
+                    notifyTts("error", "", "init-failed");
+                }
+            });
+        } catch (Exception e) {
+            ttsFailed = true;
+        }
+    }
+
+    private void notifyTts(String type, String id, String error) {
+        runOnUiThread(() -> {
+            if (webAlive()) {
+                webView.evaluateJavascript("window.__ttsEvent && window.__ttsEvent("
+                        + JSONObject.quote(type) + "," + JSONObject.quote(id == null ? "" : id)
+                        + "," + JSONObject.quote(error == null ? "" : error) + ")", null);
+            }
+        });
+    }
+
+    private Locale ttsLocale(String lang) {
+        return lang != null && lang.toLowerCase(Locale.US).startsWith("en")
+                ? Locale.US : new Locale("ar", "EG");
+    }
+
+    private int ttsLanguageResult(String lang) {
+        if (!ttsReady || tts == null) return TextToSpeech.LANG_NOT_SUPPORTED;
+        int r = tts.isLanguageAvailable(ttsLocale(lang));
+        if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
+            // Any Arabic variant counts when ar-EG specifically is absent.
+            if (!"en".equals(lang == null ? "" : lang.substring(0, Math.min(2, lang.length())))) {
+                int any = tts.isLanguageAvailable(new Locale("ar"));
+                if (any != TextToSpeech.LANG_MISSING_DATA
+                        && any != TextToSpeech.LANG_NOT_SUPPORTED) return any;
+            }
+        }
+        return r;
+    }
+
+    private boolean speakNative(String text, String lang, String id, boolean flush) {
+        if (text == null || text.trim().isEmpty()) return false;
+        if (ttsFailed || tts == null) { notifyTts("error", id, "init-failed"); return false; }
+        if (!ttsReady) {
+            synchronized (ttsPending) {
+                ttsPending.add(new String[]{text, lang, id, flush ? "1" : "0"});
+            }
+            return true;
+        }
+        int langResult = ttsLanguageResult(lang);
+        if (langResult == TextToSpeech.LANG_MISSING_DATA
+                || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+            notifyTts("error", id, langResult == TextToSpeech.LANG_MISSING_DATA
+                    ? "lang-missing" : "lang-unsupported");
+            return false;
+        }
+        Locale locale = ttsLocale(lang);
+        if (tts.setLanguage(locale) < 0) tts.setLanguage(new Locale(locale.getLanguage()));
+        int r = tts.speak(text, flush ? TextToSpeech.QUEUE_FLUSH : TextToSpeech.QUEUE_ADD,
+                null, id);
+        if (r == TextToSpeech.ERROR) { notifyTts("error", id, "speak-error"); return false; }
+        return true;
+    }
 
     private boolean webAlive() {
         return webView != null && !isFinishing() && !isDestroyed();
@@ -279,6 +375,12 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (tts != null) {
+            try { tts.stop(); } catch (Exception ignored) {}
+            try { tts.shutdown(); } catch (Exception ignored) {}
+            tts = null;
+            ttsReady = false;
+        }
         httpExecutor.shutdownNow();
         if (webView != null) {
             webView.destroy();
@@ -410,6 +512,52 @@ public class MainActivity extends Activity {
         public boolean micGranted() {
             return checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                     == PackageManager.PERMISSION_GRANTED;
+        }
+
+        @JavascriptInterface
+        public boolean ttsAvailable() {
+            return tts != null && !ttsFailed;
+        }
+
+        @JavascriptInterface
+        public String ttsStatus(String lang) {
+            if (ttsFailed || tts == null) return "failed";
+            if (!ttsReady) return "init";
+            int r = ttsLanguageResult(lang);
+            if (r == TextToSpeech.LANG_MISSING_DATA) return "lang-missing";
+            if (r == TextToSpeech.LANG_NOT_SUPPORTED) return "lang-unsupported";
+            return "ready";
+        }
+
+        @JavascriptInterface
+        public boolean ttsSpeak(String text, String lang, String utteranceId, boolean flush) {
+            final String id = utteranceId == null ? "noni" : utteranceId;
+            runOnUiThread(() -> speakNative(text, lang, id, flush));
+            return tts != null && !ttsFailed;
+        }
+
+        @JavascriptInterface
+        public void ttsStop() {
+            synchronized (ttsPending) { ttsPending.clear(); }
+            if (tts != null) {
+                try { tts.stop(); } catch (Exception ignored) {}
+            }
+        }
+
+        @JavascriptInterface
+        public void openTtsSettings() {
+            runOnUiThread(() -> {
+                try {
+                    startActivity(new Intent("com.android.settings.TTS_SETTINGS"));
+                } catch (Exception e) {
+                    try {
+                        startActivity(new Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA));
+                    } catch (Exception e2) {
+                        try { startActivity(new Intent(Settings.ACTION_SETTINGS)); }
+                        catch (Exception ignored) {}
+                    }
+                }
+            });
         }
 
         @JavascriptInterface

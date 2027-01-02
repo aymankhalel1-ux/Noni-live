@@ -598,6 +598,34 @@
   var ttsQueue = [];        // remaining sentence chunks
   var ttsLang = 'ar-EG';
   var ttsWarned = false;
+  var nativeTtsRemaining = 0;
+  var nativeTtsSeq = 0;
+  function hasNativeTts() {
+    return !!(bridge && typeof bridge.ttsSpeak === 'function' &&
+      typeof bridge.ttsStop === 'function' &&
+      (typeof bridge.ttsAvailable !== 'function' || bridge.ttsAvailable()));
+  }
+  function ttsErrorBubble(code) {
+    if (ttsWarned) return;
+    ttsWarned = true;
+    var guidance = code === 'lang-missing' || code === 'lang-unsupported'
+      ? 'مفيش صوت عربي مثبّت على الموبايل. افتح إعدادات الموبايل ← إمكانية الوصول ← تحويل النص إلى كلام، وثبّت الصوت العربي أو اختار محرك صوت بيدعم العربي، وبعدين جرّب تاني.'
+      : 'خدمة تحويل النص لكلام على الموبايل مش شغالة دلوقتي. افتح إعدادات الموبايل ← إمكانية الوصول ← تحويل النص إلى كلام واتأكد إن المحرك مفعّل، وبعدين جرّب تاني.';
+    bubble('مش قادرة أقرأ الرد بصوت الجهاز. ' + guidance, 'sys');
+  }
+  // Native Android TextToSpeech callbacks (WebView has no speechSynthesis).
+  window.__ttsEvent = function (type, id, error) {
+    if (type === 'start') {
+      if (ttsBtn) ttsBtn.textContent = '⏹ وقّف الصوت';
+    } else if (type === 'done') {
+      nativeTtsRemaining = Math.max(0, nativeTtsRemaining - 1);
+      if (!nativeTtsRemaining) resetTtsBtn();
+    } else if (type === 'error') {
+      nativeTtsRemaining = 0;
+      resetTtsBtn();
+      ttsErrorBubble(error || '');
+    }
+  };
   function refreshTtsVoices() {
     try {
       if (window.speechSynthesis) ttsVoices = speechSynthesis.getVoices() || [];
@@ -659,8 +687,10 @@
     if (ttsBtn) ttsBtn.textContent = '🔊 اسمع الرد';
     ttsBtn = null;
     ttsQueue = [];
+    nativeTtsRemaining = 0;
   }
   function stopSpeaking() {
+    try { if (bridge && bridge.ttsStop) bridge.ttsStop(); } catch (e) {}
     try { if (window.speechSynthesis) speechSynthesis.cancel(); } catch (e) {}
     resetTtsBtn();
   }
@@ -677,18 +707,29 @@
   // btn (optional) is the bubble's 🔊 button: tapping it again stops.
   function speakDevice(text, btn) {
     if (btn && btn === ttsBtn) { stopSpeaking(); return; }
-    if (!window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') {
-      if (!ttsWarned) {
-        ttsWarned = true;
-        bubble('صوت الجهاز مش متاح في المتصفح الداخلي ده، فالرد هيظهر مكتوب بس. ' +
-          'اتأكد إن خدمة تحويل النص لكلام مفعّلة في إعدادات الموبايل.', 'sys');
-      }
-      return;
-    }
     var chunks = ttsChunks(text);
     if (!chunks.length) return;
-    stopSpeaking();
     ttsLang = ttsLangOf(text);
+    if (hasNativeTts()) {
+      stopSpeaking();
+      ttsBtn = btn || null;
+      if (ttsBtn) ttsBtn.textContent = '⏹ وقّف الصوت';
+      nativeTtsRemaining = chunks.length;
+      var seq = ++nativeTtsSeq;
+      var ok = true;
+      chunks.forEach(function (chunk, i) {
+        try {
+          if (!bridge.ttsSpeak(chunk, ttsLang, 'noni-' + seq + '-' + i, i === 0)) ok = false;
+        } catch (e) { ok = false; }
+      });
+      if (!ok && !nativeTtsRemaining) { resetTtsBtn(); ttsErrorBubble('init-failed'); }
+      return;
+    }
+    if (!window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') {
+      ttsErrorBubble('init-failed');
+      return;
+    }
+    stopSpeaking();
     ttsQueue = chunks;
     ttsBtn = btn || null;
     if (ttsBtn) ttsBtn.textContent = '⏹ وقّف الصوت';
