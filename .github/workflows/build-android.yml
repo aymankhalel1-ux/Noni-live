@@ -6,7 +6,7 @@ on:
       version:
         description: "Version to release (for example 0.1.8)"
         required: true
-        default: "0.1.10"
+        default: "0.1.11"
         type: string
 
 permissions:
