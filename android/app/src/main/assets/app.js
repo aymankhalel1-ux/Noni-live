@@ -1033,6 +1033,23 @@
     $('attachWarn').textContent = '';
     $('fileInput').value = '';
   }
+  // Image attached but the selected model is blind: switch this provider
+  // to a vision model (from the key's list, else the known default) and
+  // say so — never send an image to a model that cannot see it.
+  function ensureVisionModel() {
+    var id = currentProviderId();
+    if (id === 'gemini' || P.supportsVision(id, typedModelOf(id))) return true;
+    var vision = P.visionModelFor(id, settings.discovered[id] || []);
+    if (!vision) return false;
+    settings.models[id] = vision;
+    settings.manualModels[id] = '';
+    persist();
+    buildProviderSettings();
+    refreshPicker();
+    bubble('📷 الموديل المختار ما بيشوفش صور، فبدّلت ' + P.providerById(id).name +
+      ' لموديل رؤية: ' + vision, 'sys');
+    return true;
+  }
   // Honest gate label: can the currently selected provider/model take it?
   function refreshAttachGate() {
     if (!attachment) return;
@@ -1078,10 +1095,15 @@
       return;
     }
     readFileAs(file, 'data').then(function (dataUrl) {
-      att.dataBase64 = String(dataUrl).split(',')[1] || '';
+      att.dataBase64 = P.cleanBase64(String(dataUrl).split(',').slice(1).join(','));
+      if (v.kind === 'image') att.mime = P.normalizeImageMime(file.name, file.type);
       if (!att.mime) {
         att.mime = { image: 'image/jpeg', video: 'video/mp4', pdf: 'application/pdf',
                      audio: 'audio/mpeg' }[v.kind] || 'application/octet-stream';
+      }
+      if (!att.dataBase64) {
+        bubble('مش قادرة أقرأ الصورة دي — جرّب صورة تانية بصيغة png أو jpg.', 'sys');
+        return;
       }
       if (v.kind === 'audio') {
         // Transcribe first (Gemini), put the text in the box; then ANY typed
@@ -1089,7 +1111,11 @@
         transcribeAudio(att.mime, att.dataBase64, 'الملف الصوتي «' + att.name + '»');
         return;
       }
-      if (v.kind === 'image') att.thumbUrl = URL.createObjectURL(file);
+      if (v.kind === 'image') {
+        try { att.thumbUrl = URL.createObjectURL(file); }
+        catch (e) { att.thumbUrl = 'data:' + att.mime + ';base64,' + att.dataBase64; }
+        ensureVisionModel();
+      }
       attachment = att;
       showAttachment();
       var gate = P.supportsAttachment(currentProviderId(),
@@ -1379,6 +1405,7 @@
     if (!text && att) text = P.defaultAttachmentText(att.kind, language());
     saveSettingsLocal();
     var provider = currentProviderId();
+    if (att && att.kind === 'image') ensureVisionModel();
     if (att) {
       var gate = P.supportsAttachment(provider, typedModelOf(provider), att.kind);
       if (!gate.ok) { bubble('⚠ ' + gate.reason, 'sys'); refreshAttachGate(); return; }

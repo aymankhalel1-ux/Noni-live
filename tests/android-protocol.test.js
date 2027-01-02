@@ -380,3 +380,40 @@ test('version: env-overridable name, code present, sdk pinned, debug signing kep
   assert.match(gradle, /targetSdk 34/);
   assert.doesNotMatch(gradle, /signingConfig/);
 });
+
+test('image flow simulated: mime/base64/data-url + vision auto-select per provider', () => {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+  assert.equal(P.normalizeImageMime('x.jpg', 'image/jpg'), 'image/jpeg');
+  assert.equal(P.normalizeImageMime('x.PNG', ''), 'image/png');
+  assert.equal(P.normalizeImageMime('x.heic', 'image/heic'), '');
+  assert.equal(P.cleanBase64('data:image/png;base64, ' + png + '\n'), png);
+  const att = { kind: 'image', name: 'x.jpg', mime: 'image/jpg', dataBase64: png };
+  const hist = [{ role: 'user', content: 'صف الصورة [صورة مرفقة: x.jpg]' }];
+  // Gemini inlineData
+  const g = JSON.parse(P.geminiBody(hist, { language: 'ar', attachment: att }));
+  const gp = g.contents[0].parts;
+  assert.equal(gp[0].inlineData.mimeType, 'image/jpeg');
+  assert.equal(gp[0].inlineData.data, png);
+  // OpenAI-compatible providers: image_url data URL, vision model auto-picked
+  const cases = {
+    groq: 'meta-llama/llama-4-scout-17b-16e-instruct',
+    openrouter: 'qwen/qwen2.5-vl-72b-instruct:free',
+    mistral: 'pixtral-12b-2409',
+    nvidia: 'meta/llama-3.2-90b-vision-instruct',
+    qwen: 'qwen-vl-plus'
+  };
+  for (const [id, vision] of Object.entries(cases)) {
+    assert.equal(P.visionModelFor(id, []), vision, id + ' default vision');
+    assert.equal(P.supportsAttachment(id, vision, 'image').ok, true, id);
+    const body = JSON.parse(P.openAiBody(vision, hist, { language: 'ar', attachment: att }));
+    const content = body.messages[body.messages.length - 1].content;
+    assert.equal(content[1].type, 'image_url', id);
+    assert.equal(content[1].image_url.url, 'data:image/jpeg;base64,' + png, id);
+  }
+  // blind models are gated with a clear reason, never silently sent
+  assert.equal(P.supportsAttachment('groq', 'openai/gpt-oss-120b', 'image').ok, false);
+  assert.match(P.supportsAttachment('groq', 'openai/gpt-oss-120b', 'image').reason, /مش بيشوف صور/);
+  assert.equal(P.visionModelFor('cerebras', []), '');
+  assert.match(app, /ensureVisionModel/);
+  assert.match(app, /لموديل رؤية/);
+});

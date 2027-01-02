@@ -181,6 +181,22 @@
       default: return false;
     }
   }
+  function normalizeImageMime(name, mime) {
+    const m = String(mime || '').toLowerCase().split(';')[0].trim();
+    if (m === 'image/jpg' || m === 'image/pjpeg') return 'image/jpeg';
+    if (IMAGE_MIMES.includes(m)) return m;
+    const ext = String(name || '').toLowerCase().split('.').pop();
+    return { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
+             webp: 'image/webp', gif: 'image/gif' }[ext] || '';
+  }
+  function cleanBase64(data) {
+    return String(data || '').replace(/^data:[^,]*,/, '').replace(/\s+/g, '');
+  }
+  function visionModelFor(providerId, candidates) {
+    const def = providerById(providerId);
+    const list = [...(candidates || []), ...((def && def.defaultModels) || [])];
+    return list.find((m) => m && canUseVision(providerId, m)) || '';
+  }
   function visionHintAr(providerId, model) {
     const def = providerById(providerId);
     if (!def) return '';
@@ -262,7 +278,7 @@
         msgs[i] = { role: 'user', content: [
           { type: 'text', text: msgs[i].content },
           { type: 'image_url', image_url: {
-            url: 'data:' + (attachment.mimeType || 'image/png') + ';base64,' + attachment.dataBase64 } }
+            url: 'data:' + (normalizeImageMime(attachment.name, attachment.mimeType) || 'image/jpeg') + ';base64,' + cleanBase64(attachment.dataBase64) } }
         ] };
       } else if (attachment.kind === 'text' || attachment.kind === 'audio') {
         msgs[i] = { role: 'user', content: msgs[i].content + textAttachmentBlock(attachment) };
@@ -287,7 +303,7 @@
       if (attachment.kind === 'text' || attachment.kind === 'audio') {
         parts[0] = { text: parts[0].text + textAttachmentBlock(attachment) };
       } else if (attachment.dataBase64) {
-        parts.push({ inlineData: { mimeType: attachment.mimeType, data: attachment.dataBase64 } });
+        parts.push({ inlineData: { mimeType: attachment.kind === 'image' ? (normalizeImageMime(attachment.name, attachment.mimeType) || 'image/jpeg') : attachment.mimeType, data: cleanBase64(attachment.dataBase64) } });
       }
     }
     return {
@@ -513,7 +529,7 @@
   return { MODELS, GEMINI_TYPED_MODEL, GEMINI_TYPED_FALLBACKS, VOICES, PROVIDERS, LIVE_LABEL, TYPED_LABEL,
            providerById, resolveProviderId, providerStatusText, autoSwitchOrder,
            modelsFromResponse, preferFreeModels, liveModelsFrom, geminiTextModelsFrom, geminiTypedChain, isModelUnavailable, modelDescAr,
-           systemInstruction, canUseVision, visionHintAr, validateAttachment,
+           systemInstruction, canUseVision, normalizeImageMime, cleanBase64, visionModelFor, visionHintAr, validateAttachment,
            defaultPromptFor, historyContentFor, ATTACH_LIMITS, IMAGE_MIMES, VIDEO_MIMES, AUDIO_MIMES,
            buildOpenAIRequest, buildGeminiRequest, geminiTypedModel,
            extractGeminiText, extractOpenAIText,

@@ -283,3 +283,21 @@ test('0.1.9 gemini typed chain: closed 2.5-flash replaced, ranked from key list'
   assert.match(main, /geminiGenerate/, 'typed/dictation fallback in main');
   assert.doesNotMatch(main, /GEMINI_TYPED_MODEL\) \+ ':generateContent'/, 'no single closed model for dictation');
 });
+
+test('desktop image flow simulated: data URL + inlineData + vision auto-select', () => {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+  const att = { kind: 'image', name: 'x.jpg', mimeType: 'image/jpg', size: 100, dataBase64: png };
+  const msgs = [{ role: 'user', content: 'صف الصورة' }];
+  for (const id of ['groq', 'openrouter', 'mistral', 'nvidia', 'qwen']) {
+    const vision = P.visionModelFor(id, []);
+    assert.ok(vision, id + ' vision default');
+    assert.equal(P.canUseVision(id, vision), true, id);
+    const body = P.buildOpenAIRequest({ model: vision, language: 'ar', messages: msgs, attachment: att });
+    const content = body.messages[body.messages.length - 1].content;
+    assert.equal(content[1].image_url.url, 'data:image/jpeg;base64,' + png, id);
+  }
+  const g = P.buildGeminiRequest({ model: 'gemini-3.5-flash-lite', language: 'ar', messages: msgs, attachment: att });
+  assert.equal(g.contents[0].parts[1].inlineData.mimeType, 'image/jpeg');
+  assert.equal(g.contents[0].parts[1].inlineData.data, png);
+  assert.equal(P.normalizeImageMime('x.webp', ''), 'image/webp');
+});

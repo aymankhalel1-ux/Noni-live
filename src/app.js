@@ -671,6 +671,8 @@ async function fileToBase64(file) {
   return P.bytesToBase64(bytes);
 }
 function mimeOf(file) {
+  const img = P.normalizeImageMime(file.name, file.type);
+  if (img) return img;
   if (file.type) return file.type;
   const ext = (file.name.split('.').pop() || '').toLowerCase();
   return { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp',
@@ -723,6 +725,15 @@ async function handlePickedFile(file, source) {
   } else {
     bubble('sys', 'نوع الملف ده مش مدعوم — صور، فيديو، PDF، نص (.txt/.md/.csv/.json)، أو صوت.');
     return;
+  }
+  if (att.kind === 'image' && !P.canUseVision(cfg.provider, selectedModel(cfg.provider))) {
+    const vision = P.visionModelFor(cfg.provider,
+      (cfg.dynamicModels || {})[cfg.provider] || []);
+    if (vision) {
+      cfg.models[cfg.provider] = { model: vision, manual: '' };
+      renderPicker();
+      bubble('sys', '📷 الموديل المختار ما بيشوفش صور، فبدّلت لموديل رؤية: ' + vision);
+    }
   }
   const check = P.validateAttachment(cfg.provider, selectedModel(cfg.provider), att);
   if (!check.ok) {

@@ -341,15 +341,18 @@
     { id: 'groq', name: 'Groq', kind: 'openai', modeLabel: MODE_TYPED,
       desc: '✍ كتابة + صوت الجهاز — سريع جداً وموديلات مجانية',
       baseUrl: 'https://api.groq.com/openai/v1',
-      keyUrl: 'https://console.groq.com/keys', defaultModel: 'openai/gpt-oss-120b' },
+      keyUrl: 'https://console.groq.com/keys', defaultModel: 'openai/gpt-oss-120b',
+      defaultVisionModel: 'meta-llama/llama-4-scout-17b-16e-instruct' },
     { id: 'openrouter', name: 'OpenRouter', kind: 'openai', modeLabel: MODE_TYPED,
       desc: '✍ كتابة + صوت الجهاز — موديلات مجانية كتير (:free) من مكان واحد',
       baseUrl: 'https://openrouter.ai/api/v1',
-      keyUrl: 'https://openrouter.ai/keys', defaultModel: 'openrouter/free' },
+      keyUrl: 'https://openrouter.ai/keys', defaultModel: 'openrouter/free',
+      defaultVisionModel: 'qwen/qwen2.5-vl-72b-instruct:free' },
     { id: 'mistral', name: 'Mistral', kind: 'openai', modeLabel: MODE_TYPED,
       desc: '✍ كتابة + صوت الجهاز — موديلات أوروبية سريعة بحد مجاني',
       baseUrl: 'https://api.mistral.ai/v1',
-      keyUrl: 'https://console.mistral.ai/api-keys', defaultModel: 'mistral-small-latest' },
+      keyUrl: 'https://console.mistral.ai/api-keys', defaultModel: 'mistral-small-latest',
+      defaultVisionModel: 'pixtral-12b-2409' },
     { id: 'cerebras', name: 'Cerebras', kind: 'openai', modeLabel: MODE_TYPED,
       desc: '✍ كتابة + صوت الجهاز — سرعة عالية جداً',
       baseUrl: 'https://api.cerebras.ai/v1',
@@ -357,11 +360,13 @@
     { id: 'nvidia', name: 'NVIDIA', kind: 'openai', modeLabel: MODE_TYPED,
       desc: '✍ كتابة + صوت الجهاز — Llama وQwen وMistral بحد مجاني',
       baseUrl: 'https://integrate.api.nvidia.com/v1',
-      keyUrl: 'https://build.nvidia.com/', defaultModel: 'meta/llama-3.3-70b-instruct' },
+      keyUrl: 'https://build.nvidia.com/', defaultModel: 'meta/llama-3.3-70b-instruct',
+      defaultVisionModel: 'meta/llama-3.2-90b-vision-instruct' },
     { id: 'qwen', name: 'Qwen', kind: 'openai', modeLabel: MODE_TYPED,
       desc: '✍ كتابة + صوت الجهاز — موديلات Qwen من Alibaba بحصة مجانية',
       baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
       keyUrl: 'https://bailian.console.alibabacloud.com/', defaultModel: 'qwen-plus',
+      defaultVisionModel: 'qwen-vl-plus',
       warn: 'المفتاح مرتبط بمنطقة سنغافورة (العنوان الدولي) عشان الحصة المجانية.' }
   ];
   var REMOVED_PROVIDER_IDS = ['claude', 'openai', 'deepseek', 'github'];
@@ -621,6 +626,30 @@
     }
   }
 
+  // Canonical image mime from the file type or extension (image/jpg and
+  // empty types from Android pickers must not reach providers as-is).
+  function normalizeImageMime(name, mime) {
+    mime = String(mime || '').toLowerCase().split(';')[0].trim();
+    if (mime === 'image/jpg' || mime === 'image/pjpeg') return 'image/jpeg';
+    if (IMAGE_MIMES.indexOf(mime) !== -1) return mime;
+    var ext = String(name || '').toLowerCase().split('.').pop();
+    return { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
+             webp: 'image/webp', gif: 'image/gif' }[ext] || '';
+  }
+  function cleanBase64(data) {
+    return String(data || '').replace(/^data:[^,]*,/, '').replace(/\s+/g, '');
+  }
+  // First vision-capable model: discovered list for the key first, then the
+  // provider's known vision default. '' when the provider has none.
+  function visionModelFor(providerId, candidates) {
+    var list = (candidates || []).concat(
+      providerById(providerId).defaultVisionModel || []);
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && supportsVision(providerId, list[i])) return list[i];
+    }
+    return '';
+  }
+
   // Can this provider/model take this attachment kind? {ok, reason}
   function supportsAttachment(providerId, model, kind) {
     var prov = providerById(providerId);
@@ -687,7 +716,8 @@
           content = [
             { type: 'text', text: content },
             { type: 'image_url',
-              image_url: { url: 'data:' + (att.mime || 'image/jpeg') + ';base64,' + att.dataBase64 } }
+              image_url: { url: 'data:' + (normalizeImageMime(att.name, att.mime) || 'image/jpeg') +
+                ';base64,' + cleanBase64(att.dataBase64) } }
           ];
         }
       }
@@ -718,8 +748,11 @@
         var att = opts.attachment;
         if (att.kind === 'text') text = inlineTextAttachment(text, att);
         else if (att.dataBase64) {
-          parts.push({ inlineData: { mimeType: att.mime || 'application/octet-stream',
-                                     data: att.dataBase64 } });
+          parts.push({ inlineData: {
+            mimeType: att.kind === 'image'
+              ? (normalizeImageMime(att.name, att.mime) || 'image/jpeg')
+              : (att.mime || 'application/octet-stream'),
+            data: cleanBase64(att.dataBase64) } });
         }
       }
       parts.push({ text: text });
@@ -812,6 +845,9 @@
     attachmentKindOf: attachmentKindOf,
     validateAttachment: validateAttachment,
     supportsVision: supportsVision,
+    normalizeImageMime: normalizeImageMime,
+    cleanBase64: cleanBase64,
+    visionModelFor: visionModelFor,
     supportsAttachment: supportsAttachment,
     attachmentPlaceholder: attachmentPlaceholder,
     defaultAttachmentText: defaultAttachmentText,
