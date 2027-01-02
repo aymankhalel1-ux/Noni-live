@@ -15,8 +15,12 @@ header { display:flex; justify-content:space-between; align-items:center; paddin
   display:flex; align-items:center; justify-content:center;
   box-shadow:0 0 34px rgba(80,120,255,.45); transition:transform .12s; }
 #orbCore { font-size:32px; font-weight:800; color:#fff; }
-body.listening #orb { animation:pulse 1.1s ease-in-out infinite; }
-body.speaking #orb { animation:pulse .55s ease-in-out infinite; }
+body.listening #orb { animation:pulse 1.1s ease-in-out infinite;
+  background:radial-gradient(circle at 35% 35%, #9be7ff, #2b7fd4 60%, #174a7c);
+  box-shadow:0 0 0 6px rgba(80,200,255,.35),0 0 34px rgba(80,200,255,.5); }
+body.speaking #orb { animation:pulse .55s ease-in-out infinite;
+  background:radial-gradient(circle at 35% 35%, #b8ffd9, #22c58b 60%, #0d6e4f);
+  box-shadow:0 0 0 10px rgba(120,255,190,.35),0 0 34px rgba(80,255,180,.5); }
 @keyframes pulse { 0%,100%{transform:scale(1)} 50%{transform:scale(1.09)} }
 #status { margin:6px 0 4px; color:#b9c4ff; min-height:22px; }
 #levelWrap { height:8px; background:#1a2250; border-radius:4px; margin:0 auto 10px; max-width:320px; overflow:hidden; }

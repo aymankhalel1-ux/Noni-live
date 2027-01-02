@@ -323,14 +323,14 @@ test('0.1.13 plain Live setup restored + sentence TTS + worklet batching', () =>
   const s = P.buildSetup({model:'gemini-2.5-flash-native-audio-latest',voice:'Aoede',language:'ar'}).setup;
   assert.equal(s.generationConfig.thinkingConfig, undefined);
   assert.equal(s.realtimeInputConfig, undefined);
-  assert.deepEqual(Object.keys(s).sort(), ['generationConfig','inputAudioTranscription','model','outputAudioTranscription','systemInstruction']);
+  assert.deepEqual(Object.keys(s).sort(), ['contextWindowCompression','generationConfig','inputAudioTranscription','model','outputAudioTranscription','sessionResumption','systemInstruction']);
   const long='أ'.repeat(50)+'. '+'ب'.repeat(50)+'؟'; assert.equal(P.splitSentences(long).length,2); assert.equal(P.splitSentences('أهلاً. تمام!').length,1);
   const app = fs.readFileSync(path.join(root,'src/app.js'),'utf8');
   assert.match(app, /ensurePlayCtx\(\)/);
   assert.match(app, /this\.target=Math\.round\(sampleRate\*32\/1000\)/);
   assert.doesNotMatch(app, /setInterval\(\(\) => \{\s*if \(!playSources/);
   assert.match(app, /\}, 20000\);/);
-  assert.match(app, /connectWithModel\(key, true\)/);
+  assert.match(app, /connectWithModel\(key, next\)/);
 });
 
 test('0.1.14 TTS joins: silence trimmed, fade kills click, loudness normalized, gap measured', () => {
@@ -369,4 +369,24 @@ test('0.1.14 TTS joins: silence trimmed, fade kills click, loudness normalized, 
   assert.match(html, /id="diagText"/); assert.match(html, /id="diagCopyBtn"/);
   const txt = P.diagText({liveConnectMs:900, liveTurnMs:700, ttsFirstSoundMs:1200, ttsGapsMs:[80,95]});
   assert.match(txt, /900 مللي ثانية/); assert.match(txt, /80، 95/);
+});
+
+test('0.1.15 newest live first, compression/resumption ladder, ring/barge', () => {
+  const P = require('../shared/protocol.js');
+  assert.equal(P.MODELS[0], 'gemini-4-live');
+  const live = P.liveModelsFrom([
+    {name:'models/gemini-2.5-flash-native-audio-latest',supportedGenerationMethods:['bidiGenerateContent']},
+    {name:'models/gemini-4-live',supportedGenerationMethods:['bidiGenerateContent']},
+    {name:'models/gemini-4-flash',supportedGenerationMethods:['generateContent']}]);
+  assert.deepEqual(live, ['gemini-4-live','gemini-2.5-flash-native-audio-latest']);
+  const full = P.buildSetup({model:'gemini-4-live',voice:'Aoede',language:'ar',tier:'full',resumeHandle:'h'}).setup;
+  assert.equal(full.contextWindowCompression.triggerTokens, 20000);
+  assert.equal(full.sessionResumption.handle, 'h');
+  assert.deepEqual(full.inputAudioTranscription.languageCodes, ['ar-EG']);
+  const plain = P.buildSetup({model:'gemini-4-live',tier:'plain'}).setup;
+  assert.equal(plain.contextWindowCompression, undefined);
+  const app = require('fs').readFileSync(__dirname + '/../src/app.js','utf8');
+  assert.match(app, /class Ring extends AudioWorkletProcessor/);
+  assert.match(app, /function bargeIn/);
+  assert.match(app, /sessionResumptionUpdate/);
 });

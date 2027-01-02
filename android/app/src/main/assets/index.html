@@ -24,8 +24,13 @@
          background:radial-gradient(circle at 35% 35%, #9be7ff, #2b7fd4 60%, #174a7c);
          display:flex; align-items:center; justify-content:center; font-size:32px; font-weight:800; color:#fff;
          transition: transform .15s; }
-  #orb.listening { box-shadow:0 0 0 6px rgba(80,200,255,.35); }
-  #orb.speaking { box-shadow:0 0 0 10px rgba(120,255,190,.35); }
+  #orb.listening { box-shadow:0 0 0 6px rgba(80,200,255,.35),0 0 34px rgba(80,200,255,.5);
+    background:radial-gradient(circle at 35% 35%, #9be7ff, #2b7fd4 60%, #174a7c);
+    animation:orbPulse 1.1s ease-in-out infinite; }
+  #orb.speaking { box-shadow:0 0 0 10px rgba(120,255,190,.35),0 0 34px rgba(80,255,180,.5);
+    background:radial-gradient(circle at 35% 35%, #b8ffd9, #22c58b 60%, #0d6e4f);
+    animation:orbPulse .55s ease-in-out infinite; }
+  @keyframes orbPulse { 0%,100%{transform:scale(1)} 50%{transform:scale(1.09)} }
   #status { text-align:center; min-height:20px; font-size:14px; line-height:1.45;
             overflow-wrap:anywhere; min-width:0; }
   #levelWrap { height:8px; background:#123058; border-radius:99px; overflow:hidden; flex:none; }

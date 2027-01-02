@@ -572,12 +572,46 @@
     if (playCtx.state === 'suspended') playCtx.resume();
     return playCtx;
   }
-  function playPcm24k(base64, rate, opts) {
+  
+  var ringNode=null,ringReady=false,ringActive=false,bargeCount=0;
+  function ensureRing(){
+    if(ringNode||ringReady==='loading')return; ringReady='loading';
+    try{
+      ensurePlayCtx();
+      var code="class Ring extends AudioWorkletProcessor{constructor(){super();this.buf=new Float32Array(96000);this.r=0;this.w=0;this.n=0;"+
+      "this.port.onmessage=e=>{if(e.data.clear){this.r=this.w=this.n=0;return;}const d=e.data.samples;"+
+      "for(let i=0;i<d.length;i++){this.buf[this.w]=d[i];this.w=(this.w+1)%this.buf.length;if(this.n<this.buf.length)this.n++;else this.r=(this.r+1)%this.buf.length;}};}"+
+      "process(i,o){const out=o[0][0];for(let k=0;k<out.length;k++){if(this.n>0){out[k]=this.buf[this.r];this.r=(this.r+1)%this.buf.length;this.n--;}else out[k]=0;}"+
+      "if(this.n===0)this.port.postMessage({empty:true});return true}}registerProcessor('ring',Ring)";
+      var url=URL.createObjectURL(new Blob([code],{type:'text/javascript'}));
+      playCtx.audioWorklet.addModule(url).then(function(){
+        URL.revokeObjectURL(url);
+        ringNode=new AudioWorkletNode(playCtx,'ring');ringNode.connect(playCtx.destination);
+        ringNode.port.onmessage=function(){ringActive=false;};
+        ringReady=true;
+      }).catch(function(){ringReady=false;});
+    }catch(e){ringReady=false;}
+  }
+  function bargeIn(level){
+    if(ringActive||playSources.length){
+      if(level>0.16){if(++bargeCount>=2){stopPlayback();bargeCount=0;}}
+      else bargeCount=0;
+    }
+  }
+function playPcm24k(base64, rate, opts) {
     opts = opts || {};
     var ctx = ensurePlayCtx();
     var floats = P.pcm16Base64ToFloat32(base64);
     if (opts.tts) floats = P.processTtsSamples(floats, rate || 24000).samples;
     if (!floats.length) return null;
+    if (opts.live) {
+      ensureRing();
+      if (ringReady === true && ringNode) {
+        ringActive = true; setStatus('بتتكلم…', 'speaking');
+        ringNode.port.postMessage({ samples: floats }, [floats.buffer]);
+        return { start: ctx.currentTime, end: ctx.currentTime + floats.length/24000, gapMs: null };
+      }
+    }
     var buffer = ctx.createBuffer(1, floats.length, rate || 24000);
     buffer.copyToChannel(floats, 0);
     var src = ctx.createBufferSource();
@@ -609,6 +643,8 @@
     return { start: start, end: nextPlayTime, gapMs: gapMs };
   }
   function stopPlayback() {
+    if (ringNode) ringNode.port.postMessage({ clear: true });
+    ringActive = false;
     playSources.forEach(function (s) { try { s.stop(); } catch (e) {} });
     playSources = [];
     nextPlayTime = 0;
@@ -903,7 +939,7 @@
         throw unsupported;
       }
       var attempts = [
-        { audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } },
+        { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } },
         { audio: { channelCount: 1 } },
         { audio: true }
       ];
@@ -943,6 +979,7 @@
         if (lv > 0.12 && typeof talking !== 'undefined' && talking) {
           diagLastVoiceAt = performance.now(); diagTurnArmed = true;
         }
+        if (typeof talking !== 'undefined' && talking) bargeIn(lv);
         $('level').style.width = Math.round(lv * 100) + '%';
       }, 90);
       micStream._levelTimer = levelTimer;
@@ -1007,7 +1044,7 @@
   function chosenGeminiModels() {
     var manual = manualOf('gemini').replace(/^models\//, '');
     var list = [];
-    [manual, settings.models.gemini].concat(settings.discovered.gemini || [], P.LIVE_MODELS)
+    [manual].concat(settings.discovered.gemini || [], P.LIVE_MODELS, [settings.models.gemini])
       .forEach(function (m) { if (m && list.indexOf(m) === -1) list.push(m); });
     return list;
   }
@@ -1034,7 +1071,9 @@
     return p;
   }
 
-  function connectWithModel(key, opts, index, lastClose, plainRetry) {
+  var resumeHandle=null;
+  function connectWithModel(key, opts, index, lastClose, tier) {
+    tier = tier || 'full';
     var models = chosenGeminiModels();
     if (index >= models.length) {
       var err = new Error('كل موديلات Live فشلت. ' +
@@ -1055,9 +1094,9 @@
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        if (!plainRetry) { /* fallback: same model, exact plain setup, once */
-          bubble('بجرب ' + models[index] + ' بالإعداد البسيط…', 'sys');
-          connectWithModel(key, opts, index, info, true).then(resolve, reject);
+        if (tier !== 'plain') {
+          bubble('بجرب ' + models[index] + ' بإعداد أبسط…', 'sys');
+          connectWithModel(key, opts, index, info, tier === 'full' ? 'safe' : 'plain').then(resolve, reject);
           return;
         }
         bubble('موديل ' + models[index] + ' فشل: ' +
@@ -1065,7 +1104,7 @@
         connectWithModel(key, opts, index + 1, info).then(resolve, reject);
       }
       ws.onopen = function () {
-        ws.send(JSON.stringify(P.setupMessage(models[index], $('voice').value, language())));
+        ws.send(JSON.stringify(P.setupMessage(models[index], $('voice').value, language(), tier, resumeHandle)));
       };
       ws.onmessage = function (ev) {
         var handle = function (msg) {
@@ -1110,6 +1149,13 @@
 
   function handleServer(msg) {
     if (!session) return;
+    if (msg.sessionResumptionUpdate && msg.sessionResumptionUpdate.newHandle)
+      resumeHandle = msg.sessionResumptionUpdate.newHandle;
+    if (msg.goAway && talking) {
+      var oldWs = session.ws;
+      connectLive({}).then(function(){ try{oldWs.close();}catch(e){} }, function(){});
+      return;
+    }
     var sc = msg.serverContent;
     if (!sc) return;
     if (sc.interrupted) stopPlayback();

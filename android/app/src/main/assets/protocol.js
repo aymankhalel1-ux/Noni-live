@@ -12,9 +12,9 @@
   'use strict';
 
   var LIVE_MODELS = [
-    'gemini-2.5-flash-native-audio-latest',
-    'gemini-3.8-live',
+    'gemini-4-live', 'gemini-live-1', 'gemini-3.8-live',
     'gemini-3.1-flash-live-preview',
+    'gemini-2.5-flash-native-audio-latest',
     'gemini-2.5-flash-native-audio-preview-12-2025',
     'gemini-2.5-flash-preview-native-audio-dialog'
   ];
@@ -59,8 +59,8 @@
       : 'انت نوني، مساعدة ودودة. ردي بالعربي المصري البسيط وباختصار ووضوح. دي دردشة بس، ما تنفذيش أوامر على الجهاز.';
   }
 
-  function setupMessage(model, voice, language) {
-    return {
+  function setupMessage(model, voice, language, tier, resumeHandle) {
+    var msg = {
       setup: {
         model: 'models/' + String(model || LIVE_MODELS[0]).replace(/^models\//, ''),
         generationConfig: {
@@ -68,10 +68,16 @@
           speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice || 'Aoede' } } }
         },
         systemInstruction: { parts: [{ text: systemPrompt(language) }] },
-        inputAudioTranscription: {},
+        inputAudioTranscription: tier === 'plain' ? {} : { languageCodes: [language === 'en' ? 'en-US' : 'ar-EG'] },
         outputAudioTranscription: {}
       }
     };
+    if (tier !== 'plain') {
+      msg.setup.contextWindowCompression = { triggerTokens: 20000,
+        slidingWindow: { targetTokens: 10000 } };
+      msg.setup.sessionResumption = resumeHandle ? { handle: resumeHandle } : {};
+    }
+    return msg;
   }
 
   function audioChunkMessage(base64Pcm16k) {
@@ -288,8 +294,7 @@
     models.forEach(function (m) {
       var name = String(m.name || '').replace(/^models\//, '');
       var methods = m.supportedGenerationMethods || [];
-      var isLive = /live|native-audio/.test(name) ||
-        methods.indexOf('bidiGenerateContent') !== -1;
+      var isLive = methods.length ? methods.indexOf('bidiGenerateContent') !== -1 : /live|native-audio/.test(name);
       if (!isLive || /translate|transcribe|tts|robotics/.test(name)) return;
       if (found.indexOf(name) === -1) found.push(name);
     });

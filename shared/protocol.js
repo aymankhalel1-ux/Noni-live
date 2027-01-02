@@ -8,11 +8,11 @@
   else root.SharedProtocol = api;
 })(typeof self !== 'undefined' ? self : this, function () {
   const MODELS = [
-    'gemini-2.5-flash-native-audio-latest',
+    'gemini-4-live', 'gemini-live-1', 'gemini-3.8-live',
     'gemini-3.1-flash-live-preview',
+    'gemini-2.5-flash-native-audio-latest',
     'gemini-2.5-flash-native-audio-preview-12-2025',
-    'gemini-2.5-flash-preview-native-audio-dialog',
-    'gemini-3.8-live'
+    'gemini-2.5-flash-preview-native-audio-dialog'
   ];
   const GEMINI_TYPED_MODEL = 'gemini-3.5-flash-lite';
   const GEMINI_TYPED_FALLBACKS = ['gemini-3.5-flash-lite', 'gemini-3.5-flash',
@@ -98,11 +98,17 @@
     return free.length ? free : list;
   }
   function liveModelsFrom(models) {
-    return (models || []).filter((m) => {
+    const names = (models || []).filter((m) => {
       const name = ((m && m.name) || '').replace('models/', '');
       const methods = (m && m.supportedGenerationMethods) || [];
-      return /live|native-audio/.test(name) || methods.includes('bidiGenerateContent');
+      return methods.length ? methods.includes('bidiGenerateContent')
+        : /live|native-audio/.test(name);
     }).map((m) => (m.name || '').replace('models/', ''));
+    return [...new Set(names)].sort((a,b)=>{
+      const ia=MODELS.indexOf(a), ib=MODELS.indexOf(b);
+      if(ia>=0||ib>=0) return (ia<0?99:ia)-(ib<0?99:ib);
+      return 0;
+    });
   }
 
   /* موديلات كتابة Gemini من قائمة مفتاحك: generateContent بس،
@@ -412,10 +418,9 @@
   }
 
   /* ---------- Gemini Live ---------- */
-  function buildSetup({ model, voice, language }) {
-    return {
-      setup: {
-        model: 'models/' + model,
+  function buildSetup({ model, voice, language, tier, resumeHandle }) {
+    const setup = {
+        model: 'models/' + String(model).replace(/^models\//,''),
         generationConfig: {
           responseModalities: ['AUDIO'],
           speechConfig: {
@@ -423,10 +428,15 @@
           }
         },
         systemInstruction: { parts: [{ text: systemInstruction(language) }] },
-        inputAudioTranscription: {},
+        inputAudioTranscription: tier==='plain' ? {} : { languageCodes: [language==='en'?'en-US':'ar-EG'] },
         outputAudioTranscription: {}
-      }
     };
+    if (tier !== 'plain') {
+      setup.contextWindowCompression = { triggerTokens: 20000,
+        slidingWindow: { targetTokens: 10000 } };
+      setup.sessionResumption = resumeHandle ? { handle: resumeHandle } : {};
+    }
+    return { setup };
   }
   function buildAudioChunk(base64Pcm) {
     return { realtimeInput: { audio: { data: base64Pcm, mimeType: 'audio/pcm;rate=16000' } } };
@@ -504,7 +514,7 @@
   }
   function micAttempts(micId) {
     const list = [
-      { audio: { echoCancellation: true, noiseSuppression: true,
+      { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true,
                  ...(micId ? { deviceId: { exact: micId } } : {}) } },
       { audio: micId ? { deviceId: { ideal: micId } } : true },
       { audio: true }

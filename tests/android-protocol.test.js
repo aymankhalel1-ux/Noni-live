@@ -21,8 +21,7 @@ test('setup message has model, audio, voice, transcription, no tools', () => {
   assert.ok(m.setup.outputAudioTranscription);
   assert.equal(m.setup.tools, undefined);
   assert.deepEqual(Object.keys(m.setup).sort(),
-    ['generationConfig', 'inputAudioTranscription', 'model',
-     'outputAudioTranscription', 'systemInstruction']);
+    ['contextWindowCompression','generationConfig','inputAudioTranscription','model','outputAudioTranscription','sessionResumption','systemInstruction']);
   assert.match(P.setupMessage('m', 'Aoede', 'en').setup.systemInstruction.parts[0].text, /English/);
 });
 
@@ -98,7 +97,7 @@ test('live + typed gemini model filters', () => {
     { name: 'models/gemini-2.5-flash-preview-tts', supportedGenerationMethods: ['generateContent'] }
   ];
   assert.deepEqual(P.liveModelsFrom(list),
-    ['gemini-2.5-flash-native-audio-latest', 'gemini-3.8-live']);
+    ['gemini-3.8-live', 'gemini-2.5-flash-native-audio-latest']);
   assert.deepEqual(P.geminiTypedModelsFrom(list), ['gemini-2.5-flash']);
   for (const m of ['gemini-2.5-flash-native-audio-latest', 'gemini-3.1-flash-live-preview',
     'gemini-2.5-flash-native-audio-preview-12-2025',
@@ -450,7 +449,7 @@ test('0.1.13 android plain setup, cache, plain retry, TTS parse, history', () =>
   const app = fs2.readFileSync(path2.join(root2,'android/app/src/main/assets/app.js'),'utf8');
   assert.match(app, /JSON\.parse\(\(r && r\.body\)/);
   assert.match(app, /24\*3600\*1000/);
-  assert.match(app, /plainRetry/);
+  assert.match(app, /tier !== 'plain'/);
   assert.match(app, /startCapture\(function \(base64\) \{\s*if \(session && session\.ws\.readyState/);
   assert.match(app, /sampleRate: 24000/);
   assert.match(app, /history = history\.slice\(-12\)/);
@@ -466,4 +465,17 @@ test('0.1.14 android TTS joins + diag counters, no VAD/thinking', () => {
   assert.doesNotMatch(app, /thinkingBudget|realtimeInputConfig/);
   const html = fs.readFileSync(path.join(root,'android/app/src/main/assets/index.html'),'utf8');
   assert.match(html, /id="diagText"/); assert.match(html, /id="diagCopyBtn"/);
+});
+
+test('0.1.15 android newest live, ladder, ring/barge', () => {
+  const fs = require('fs');
+  const P = require('../android/app/src/main/assets/protocol.js');
+  assert.equal(P.LIVE_MODELS[0], 'gemini-4-live');
+  const full = P.setupMessage('gemini-4-live','Aoede','ar','full','h').setup;
+  assert.equal(full.sessionResumption.handle, 'h');
+  assert.equal(full.contextWindowCompression.slidingWindow.targetTokens, 10000);
+  const app = fs.readFileSync(__dirname + '/../android/app/src/main/assets/app.js','utf8');
+  assert.match(app, /class Ring extends AudioWorkletProcessor/);
+  assert.match(app, /function bargeIn/);
+  assert.match(app, /autoGainControl: true/);
 });

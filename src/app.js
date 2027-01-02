@@ -497,7 +497,7 @@ async function getMicStream(micId) {
 
 /* ---------- الاتصال بـ Gemini Live ---------- */
 function geminiCandidates() {
-  return [...new Set([selectedModel('gemini'), ...P.MODELS])].filter(Boolean);
+  return [...new Set([...P.MODELS, selectedModel('gemini')])].filter(Boolean);
 }
 async function connect() {
   const key = await window.noni.getKey('gemini');
@@ -513,7 +513,9 @@ function closeWsIntentionally() {
   if (ws) { try { ws.close(); } catch {} }
   ws = null; wsReady = false;
 }
-function connectWithModel(key, plainRetry) {
+let resumeHandle=null;
+function connectWithModel(key, tier) {
+  tier = tier || 'full';
   return new Promise((resolve) => {
     const model = candidates[modelTryIndex];
     setStatus('بوصل بـ ' + model + '…');
@@ -530,9 +532,10 @@ function connectWithModel(key, plainRetry) {
     const fail = () => {
       if (settled || wsIntentionalClose) { clearTimeout(timer); if (!settled) { settled = true; resolve(false); } return; }
       settled = true; wsReady = false; clearTimeout(timer);
-      if (!plainRetry) { /* fallback: same model, exact plain setup, once */
-        bubble('sys', 'بجرب ' + model + ' بالإعداد البسيط…');
-        connectWithModel(key, true).then(resolve);
+      if (tier !== 'plain') { /* سلم رجوع: كامل ثم آمن ثم بسيط */
+        const next = tier === 'full' ? 'safe' : 'plain';
+        bubble('sys', 'بجرب ' + model + ' بإعداد أبسط…');
+        connectWithModel(key, next).then(resolve);
       } else if (modelTryIndex + 1 < candidates.length) {
         modelTryIndex++;
         bubble('sys', 'الموديل ' + model + ' مش متاح، بجرب ' + candidates[modelTryIndex]);
@@ -543,7 +546,7 @@ function connectWithModel(key, plainRetry) {
         resolve(false);
       }
     };
-    socket.onopen = () => socket.send(JSON.stringify(P.buildSetup({ model, voice: cfg.voice, language: cfg.language })));
+    socket.onopen = () => socket.send(JSON.stringify(P.buildSetup({ model, voice: cfg.voice, language: cfg.language, tier, resumeHandle })));
     socket.onerror = fail;
     socket.onclose = () => {
       if (wsIntentionalClose) return; /* قفل مقصود: لا فشل ولا تبديل تلقائي */
@@ -561,6 +564,13 @@ function connectWithModel(key, plainRetry) {
         renderDiag();
         setStatus(talking ? 'بيسمعك دلوقتي، اتكلم' : 'متصلة — اكتب أو دوس ابدأ الكلام');
         resolve(true);
+        return;
+      }
+      if (msg.sessionResumptionUpdate && msg.sessionResumptionUpdate.newHandle)
+        resumeHandle = msg.sessionResumptionUpdate.newHandle;
+      if (msg.goAway && talking) { /* تجديد الجلسة قبل ما تقفل */
+        const old = ws; wsIntentionalClose = true;
+        connectWithModel(key).then((ok)=>{ if(ok&&old) try{old.close();}catch{} });
         return;
       }
       const sc = msg.serverContent;
@@ -1049,7 +1059,7 @@ registerProcessor('cap',Cap)`;
       captureNode.port.onmessage = (e) => { /* PCM16 جاهز من الـWorklet: 31 رسالة/ثانية */
         if (!audioCtx) return;
         const now=performance.now();
-        if(e.data.level>0.12&&talking){diagLastVoiceAt=now;diagTurnArmed=true;}
+        if(e.data.level>0.12&&talking){diagLastVoiceAt=now;diagTurnArmed=true;} if(talking)bargeIn(e.data.level);
         if(now-lastLevelAt>=100){lastLevelAt=now;els.level.style.width=Math.round(e.data.level*100)+'%';}
         if(talking&&ws&&wsReady) ws.send(JSON.stringify(P.buildAudioChunk(
           P.bytesToBase64(new Uint8Array(e.data.pcm.buffer)))));
@@ -1081,6 +1091,33 @@ function stopMic() {
 function ensurePlayCtx(){ if(!playCtx) playCtx=new AudioContext({sampleRate:24000,latencyHint:'interactive'});
   if(playCtx.state==='suspended') playCtx.resume(); return playCtx; }
 let playEndedCb=null;
+
+/* حلقة تشغيل Worklet: صوت Live من غير فجوات جدولة (0.1.15) */
+let ringNode=null,ringReady=false,ringActive=false,bargeCount=0;
+async function ensureRing(){
+  if(ringNode||ringReady==='loading')return;
+  ringReady='loading';
+  try{
+    ensurePlayCtx();
+    const code=`class Ring extends AudioWorkletProcessor{constructor(){super();this.buf=new Float32Array(24000*4);this.r=0;this.w=0;this.n=0;
+    this.port.onmessage=e=>{if(e.data.clear){this.r=this.w=this.n=0;return;}
+    const d=e.data.samples;for(let i=0;i<d.length;i++){this.buf[this.w]=d[i];this.w=(this.w+1)%this.buf.length;if(this.n<this.buf.length)this.n++;else this.r=(this.r+1)%this.buf.length;}};}
+    process(i,o){const out=o[0][0];for(let k=0;k<out.length;k++){if(this.n>0){out[k]=this.buf[this.r];this.r=(this.r+1)%this.buf.length;this.n--;}else out[k]=0;}
+    if(this.n===0)this.port.postMessage({empty:true});return true}}
+    registerProcessor('ring',Ring)`;
+    const url=URL.createObjectURL(new Blob([code],{type:'text/javascript'}));
+    await playCtx.audioWorklet.addModule(url);URL.revokeObjectURL(url);
+    ringNode=new AudioWorkletNode(playCtx,'ring');ringNode.connect(playCtx.destination);
+    ringNode.port.onmessage=()=>{if(ringActive){ringActive=false;document.body.classList.remove('speaking');}};
+    ringReady=true;
+  }catch{ringReady=false;}
+}
+function bargeIn(level){
+  if(ringActive||playSources.length){
+    if(level>0.16){if(++bargeCount>=2){stopPlayback();bargeCount=0;}}
+    else bargeCount=0;
+  }
+}
 function playPcm24k(b64, rate, opts) {
   opts = opts || {};
   ensurePlayCtx();
@@ -1089,6 +1126,14 @@ function playPcm24k(b64, rate, opts) {
   let float = P.pcm16ToFloat(int16);
   if (opts.tts) float = P.processTtsSamples(float, rate || 24000).samples;
   if (!float.length) return null;
+  if (opts.live) {
+    ensureRing();
+    if (ringReady === true && ringNode) {
+      ringActive = true; document.body.classList.add('speaking');
+      ringNode.port.postMessage({ samples: float }, [float.buffer]);
+      return { start: playCtx.currentTime, end: playCtx.currentTime + float.length/24000, gapMs: null };
+    }
+  }
   const buffer = playCtx.createBuffer(1, float.length, rate || 24000);
   buffer.copyToChannel(float, 0);
   const src = playCtx.createBufferSource();
@@ -1122,6 +1167,8 @@ function playPcm24k(b64, rate, opts) {
   return { start: startAt, end: playHead, gapMs };
 }
 function stopPlayback() {
+  if (ringNode) ringNode.port.postMessage({ clear: true });
+  ringActive = false;
   playSources.forEach((s) => { try { s.stop(); } catch {} });
   playSources = []; playHead = 0;
   document.body.classList.remove('speaking');
