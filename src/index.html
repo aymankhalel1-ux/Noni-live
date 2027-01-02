@@ -2,13 +2,13 @@
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src wss://generativelanguage.googleapis.com; style-src 'self'; script-src 'self' blob:; worker-src blob:; img-src 'self' data:; media-src 'self' blob:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src wss://generativelanguage.googleapis.com; style-src 'self'; script-src 'self' blob:; worker-src blob:; img-src 'self' data: blob:; media-src 'self' blob:">
 <title>Noni Live</title>
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
 <header>
-  <div class="title">نوني لايف <span>Noni Live 0.1.7</span></div>
+  <div class="title">نوني لايف <span id="versionSpan">Noni Live</span></div>
   <div class="header-btns">
     <button id="settingsBtn" class="icon-btn" title="الإعدادات">⚙</button>
     <button id="exitBtn" class="icon-btn exit" title="خروج من البرنامج">خروج</button>
@@ -27,6 +27,7 @@
   <div id="pickerWrap">
     <button id="modelBtn" type="button" aria-haspopup="listbox" aria-expanded="false">
       <span id="modelBtnName">Gemini Live</span>
+      <span id="modelBtnMode"></span>
       <span id="modelBtnModel" dir="ltr"></span>
       <span class="chev">▾</span>
     </button>
@@ -36,15 +37,31 @@
 
 <section id="chat" aria-label="المحادثة"></section>
 
+<div id="attachPreview" hidden></div>
 <form id="inputRow">
+  <div id="attachWrap">
+    <button id="attachBtn" type="button" title="إرفاق صورة أو فيديو أو ملف" aria-haspopup="menu" aria-expanded="false">📎</button>
+    <div id="attachMenu" role="menu" hidden>
+      <button type="button" role="menuitem" data-attach="images">🖼 الصور</button>
+      <button type="button" role="menuitem" data-attach="videos">🎬 مقاطع الفيديو</button>
+      <button type="button" role="menuitem" data-attach="files">📄 الملفات</button>
+    </div>
+  </div>
+  <button id="dictateBtn" type="button" title="إملاء بالصوت — الكلام هيتكتب في الخانة ومش هيتبعت لوحده">🎤</button>
   <input id="textInput" type="text" placeholder="اكتب هنا… الرد هيظهر ويتقال بصوت" autocomplete="off">
+  <button id="cancelBtn" type="button" hidden>إلغاء</button>
   <button id="sendBtn" type="submit">ابعت</button>
+  <input id="imageInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+  <input id="videoInput" type="file" accept="video/mp4,video/webm,video/quicktime,video/mpeg,.mov" hidden>
+  <input id="fileInput" type="file" accept=".txt,.md,.csv,.json,application/pdf,audio/*,.mp3,.wav,.ogg,.m4a,.flac" hidden>
 </form>
+<div id="attachHint" class="hint"></div>
 
 <section id="settings" hidden>
   <h2>الإعدادات</h2>
   <p class="hint">اختار الموديل من القائمة في الشاشة الرئيسية — التبديل يدوي، وكل مزود له مفتاحه وحدّه لوحده.
-  الصوت الفوري على Gemini Live بس، وباقي المزودين للدردشة المكتوبة والرد بصوت الجهاز.</p>
+  🎙 الصوت الفوري على Gemini Live بس، وباقي المزودين ✍ للكتابة والرد بصوت الجهاز.
+  Gemini كمان بيرد كتابة وبيشوف صور وفيديو (لحد 15MB) وPDF بنفس المفتاح.</p>
   <label class="autoSettings">
     <input id="autoSwitchSettings" type="checkbox">
     تبديل تلقائي عند الفشل أو انتهاء الحد (مقفول افتراضياً — شغّله بس لو عاوزه)
@@ -87,6 +104,7 @@
   <p class="hint">كل مفتاح بيتحفظ مشفر على جهازك لوحده. حط مفاتيحك بنفسك وما تصوّرهاش أبداً.</p>
 </section>
 
+<script src="../shared/protocol.js"></script>
 <script src="live-protocol.js"></script>
 <script src="app.js"></script>
 </body>
