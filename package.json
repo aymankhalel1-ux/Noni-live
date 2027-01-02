@@ -8,7 +8,8 @@
     "files": [
       "src/**/*",
       "assets/**/*",
-      "package.json"
+      "package.json",
+      "shared/**/*"
     ],
     "nsis": {
       "allowToChangeInstallationDirectory": true,
@@ -53,10 +54,10 @@
   "scripts": {
     "dist": "electron-builder --win nsis",
     "start": "electron .",
-    "test": "node --test tests/protocol.test.js",
+    "test": "node --test tests/*.test.js",
     "dist:linux": "electron-builder --linux deb AppImage",
     "postinstall": "node scripts/make-icon.js"
   },
-  "version": "0.1.7",
+  "version": "0.1.8",
   "homepage": "https://github.com/aymankhalel1-ux/Noni-live"
 }
